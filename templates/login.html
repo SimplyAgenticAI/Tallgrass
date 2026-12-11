@@ -41,6 +41,12 @@
     </div>
     {% endif %}
 
+    {% if verify_note %}
+    <div class="auth-note">
+      <b>{{ verify_note }}</b>
+    </div>
+    {% endif %}
+
     {% if error %}
     <div class="auth-error">{{ error }}</div>
     {% endif %}

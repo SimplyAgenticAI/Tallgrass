@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS users (
     subscription_status   TEXT,                       -- active | past_due | canceled
     current_period_end    TEXT,
     is_admin              INTEGER DEFAULT 0,
+    -- 1 only after this person has opened a confirmation link while signed
+    -- in. An address in ADMIN_EMAILS is not an admin until then.
+    email_verified        INTEGER DEFAULT 0,
+    -- Bumped when the password changes, so other browsers' cookies stop
+    -- working. The browser that made the change stores the new value.
+    session_version       INTEGER DEFAULT 0,
     created_at            TEXT DEFAULT CURRENT_TIMESTAMP,
     -- Set when the account was created through a promo (see billing.py).
     -- Checkout reads it to attach a trial. Null for everyone else.
@@ -496,6 +502,16 @@ def _migrate(conn):
     # account that existed before, which is what keeps their price unchanged.
     if "signup_offer" not in _columns(conn, "users"):
         conn.execute("ALTER TABLE users ADD COLUMN signup_offer TEXT")
+
+    # Existing installs predate both columns. Fresh databases get them from
+    # CREATE TABLE; this is the path an upgraded disk takes.
+    user_cols = _columns(conn, "users")
+    if "email_verified" not in user_cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0")
+    if "session_version" not in user_cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN session_version INTEGER DEFAULT 0")
     # Case-insensitive uniqueness, in the index rather than in a check that
     # has to be remembered at every call site.
     conn.execute(
