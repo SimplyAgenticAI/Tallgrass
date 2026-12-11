@@ -1,4 +1,5 @@
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -76,7 +77,7 @@ def _manifest_version(default="0.0.0"):
 #   APP_VERSION moves on every commit.
 #   The manifest version moves ONLY when something in extension/ moves — and
 #   when it does, that is the signal a store upload is owed.
-APP_VERSION = "33.7"
+APP_VERSION = "33.8"
 
 # What is actually PUBLISHED on the Chrome Web Store right now.
 #
@@ -270,11 +271,11 @@ CSP = "; ".join((
     "frame-ancestors 'none'",
     "form-action 'self'",
     "script-src 'self'",
-    # Two named origins, for the typeface and nothing else. script-src is
-    # untouched and still strict, which is the half that actually matters:
-    # a stylesheet or a font file cannot execute.
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    "font-src 'self' https://fonts.gstatic.com",
+    # The typeface is self-hosted, so no third-party style or font origin.
+    # script-src is untouched and still strict, which is the half that
+    # actually matters: a stylesheet or a font file cannot execute.
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self'",
     "img-src 'self' data: https:",
     "connect-src 'self'",
 ))
@@ -291,7 +292,13 @@ def _stamp_static(endpoint, values):
     This relies on APP_VERSION being bumped with each change, which it is.
     """
     if endpoint == "static" and "filename" in values:
-        values["v"] = APP_VERSION
+        # Font preloads have to match the URL inside the stylesheet exactly,
+        # query string included, or the browser downloads the file twice.
+        # The faces are referenced from CSS as a plain path, so they stay
+        # unstamped. The stylesheet URL itself still changes with the version.
+        name = values.get("filename") or ""
+        if not str(name).startswith("fonts/"):
+            values["v"] = APP_VERSION
 
 
 @app.before_request
@@ -368,18 +375,54 @@ def add_cors_headers(response):
     return response
 
 
-def client_ip():
-    """The caller's address, as seen from behind Render's proxy.
+def _plausible_ip(value):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
-    remote_addr on a hosted instance is the proxy, so every visitor shares one
-    value and a per-address limit would throttle the whole internet at once.
-    X-Forwarded-For is a chain the client can prepend to, but the platform
-    appends the real peer last, so the final entry is the one to trust.
+
+def client_ip():
+    """The caller's address, one bucket per visitor.
+
+    Public traffic to a Render web service enters through Cloudflare, then
+    Render's load balancer. The socket peer is that proxy, so remote_addr is
+    shared by everyone and cannot be a per-visitor limit.
+
+    Cloudflare sets CF-Connecting-IP to the single address that connected to
+    its edge, and replaces a value the client sent. It also sets CF-Ray on
+    that same request, which is how we know the header came from Cloudflare
+    rather than from the caller. Render forwards both.
+
+    X-Forwarded-For is a chain. Render's proxy sets the first entry to the
+    client IP; addresses after it are proxy hops, and the last one is often
+    Cloudflare itself. Using the last hop would put every visitor in one
+    bucket. A client can also prepend to the chain before it reaches
+    Cloudflare, which appends rather than replacing, so the first entry is
+    only the fallback for when the Cloudflare visitor header is absent.
+
+    Off Render nothing overwrites these headers, so they are ignored and the
+    socket peer is used.
     """
+    remote = request.remote_addr or ""
+    if not os.environ.get("RENDER"):
+        return remote
+
+    # CF-Ray is present only once Cloudflare has handled the request.
+    # Without it, a caller who can reach the process directly could invent
+    # CF-Connecting-IP and pick their own bucket.
+    if request.headers.get("CF-Ray"):
+        connecting = (request.headers.get("CF-Connecting-IP") or "").strip()
+        if _plausible_ip(connecting):
+            return connecting
+
     forwarded = request.headers.get("X-Forwarded-For", "")
     if forwarded:
-        return forwarded.split(",")[-1].strip()
-    return request.remote_addr or ""
+        first = forwarded.split(",")[0].strip()
+        if _plausible_ip(first):
+            return first
+    return remote
 
 
 def _uid():
@@ -2454,8 +2497,7 @@ def _visitor_hash():
     There is no third-party analytics script anywhere in this app.
     """
     import hashlib
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    address = (forwarded.split(",")[0].strip() or request.remote_addr or "?")
+    address = client_ip() or "?"
     raw = f"{address}|{request.headers.get('User-Agent', '')}|{app.secret_key}"
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:32]
 
@@ -2504,7 +2546,8 @@ def login():
     error = None
     if request.method == "POST":
         user, error = auth.verify_user(
-            request.form.get("email"), request.form.get("password")
+            request.form.get("email"), request.form.get("password"),
+            ip=client_ip(),
         )
         if user:
             auth.login_session(user)
@@ -3489,9 +3532,14 @@ def api_change_password():
 
     # Re-authenticate before changing the credential, so a hijacked session
     # cannot lock the real owner out.
-    _, error = auth.verify_user(user["email"], body.get("current") or "")
+    _, error = auth.verify_user(
+        user["email"], body.get("current") or "", ip=client_ip())
     if error:
-        return jsonify({"ok": False, "error": "Current password is incorrect."}), 400
+        # A delay or an address cap is not a wrong password, and saying so
+        # would send the owner off to reset a password that was fine.
+        if error == "Email or password is incorrect.":
+            error = "Current password is incorrect."
+        return jsonify({"ok": False, "error": error}), 400
 
     error = auth.set_password(user["id"], body.get("new") or "")
     if error:

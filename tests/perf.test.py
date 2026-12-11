@@ -15,6 +15,7 @@ Run: python tests/perf.test.py
 """
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -156,6 +157,30 @@ def main():
     page = client.get("/settings")
     check("but a page is never stored",
           "no-store" in page.headers.get("Cache-Control", ""), True)
+
+    print()
+    print("the homepage does not block on the meadow or a third-party font")
+    home = client.get("/").get_data(as_text=True)
+    field = re.search(r"<script\b[^>]*field\.js[^>]*>", home)
+    check("field.js is on the homepage", field is not None, True)
+    check("and it is deferred", field is not None and " defer" in " " + field.group(0), True)
+    # defer is safe here: the file never calls document.write, it only reads
+    # the canvas once the document has been parsed, and outlier.js does not
+    # call into it. Checked by reading the file, and by the attribute above.
+    check("no document.write in field.js",
+          "document.write" in open(os.path.join(
+              os.path.dirname(__file__), "..", "static", "js", "field.js"),
+              encoding="utf-8").read(),
+          False)
+    check("the typeface is not a render-blocking Google stylesheet",
+          "fonts.googleapis.com" in home, False)
+    check("the latin faces are preloaded",
+          "fonts/fraunces-latin.woff2" in home and "fonts/inter-latin.woff2" in home
+          and 'as="font"' in home, True)
+    face = open(os.path.join(os.path.dirname(__file__), "..", "static", "css",
+                             "outlier.css"), encoding="utf-8").read()
+    check("self-hosted faces use font-display: swap",
+          "font-display: swap" in face, True)
 
     shutil.rmtree(tmp, ignore_errors=True)
 

@@ -159,6 +159,55 @@ def main():
         check("    but still above the page" % (), luminance(well) > luminance(page), True)
 
     print()
+    print("the homepage lines that were short of AA")
+    # The feed preview sits on the floating surface. Fading a whole row, or
+    # taking the faint colour down another 15%, pushed several of those lines
+    # under 4.5:1. The header button is the other one: near-white on emerald.
+
+    def declared_opacity(selector):
+        opacity = 1.0
+        cleaned = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        for prelude, body in re.findall(r"([^{}]+)\{([^}]*)\}", cleaned):
+            selectors = [part.strip() for part in prelude.split(",")]
+            if selector not in selectors:
+                continue
+            found = re.search(r"opacity:\s*([0-9.]+)", body)
+            if found:
+                opacity *= float(found.group(1))
+        return opacity
+
+    def on_preview(token, *selectors):
+        colour, _alpha = rgb(t[token])
+        opacity = 1.0
+        for selector in selectors:
+            opacity *= declared_opacity(selector)
+        front = colour if opacity >= 0.999 else flatten(colour, opacity, float_surface)
+        return ratio(front, float_surface)
+
+    preview_lines = (
+        ("the quiet caption", "--text", ".lpc-quiet", ".lpc-quiet .lpc-caption"),
+        ("the quiet group name", "--emerald-dim", ".lpc-quiet", ".lpc-group"),
+        ("the quiet chip", "--text-muted", ".lpc-quiet", ".lpc-chip"),
+        ("the quiet counts", "--text-faint", ".lpc-quiet", ".lpc-counts"),
+        ("the quiet tier", "--text-faint", ".lpc-quiet", ".lpc-tier"),
+        ("the typical line", "--text-faint", ".lpc-typical"),
+    )
+    for name, token, *selectors in preview_lines:
+        r = on_preview(token, *selectors)
+        check("  %s (%.2f:1)" % (name, r), r >= 4.5, True)
+
+    cta_rule = re.search(r"\.lp-bar-cta\s*\{([^}]*)\}", css)
+    cta_hex = re.search(r"color:\s*(#[0-9a-fA-F]{6})", cta_rule.group(1) if cta_rule else "")
+    cta_colour, _alpha = rgb(cta_hex.group(1)) if cta_hex else (None, None)
+    check("  the header button states a flat ink", cta_colour is not None, True)
+    if cta_colour is not None:
+        for token, name in (("--emerald", "the light end of the button"),
+                            ("--emerald-dim", "the dark end of the button")):
+            bg, _alpha = rgb(t[token])
+            r = ratio(cta_colour, bg)
+            check("  header button on %s (%.2f:1)" % (name, r), r >= 4.5, True)
+
+    print()
     print("the things that were frosted stay unfrosted")
     # Blur across a sticky bar or a card costs a GPU pass on every scroll frame
     # and softens the content being scrolled. A true overlay may blur again one

@@ -27,9 +27,7 @@
 <link rel="icon" href="{{ url_for('favicon_ico') }}" sizes="any">
 <link rel="apple-touch-icon" href="{{ url_for('apple_touch_icon') }}">
 <script type="application/ld+json">{{ software_jsonld | tojson }}</script>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Inter:wght@400..800&display=swap">
+{% include "_fonts.html" %}
 <link rel="stylesheet" href="{{ url_for('static', filename='css/outlier.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/seasonal.css') }}">
 </head>
@@ -332,6 +330,6 @@
   {% include "_public_footer.html" %}
 </main>
 
-<script src="{{ url_for('static', filename='js/field.js') }}"></script>
+<script src="{{ url_for('static', filename='js/field.js') }}" defer></script>
 </body>
 </html>

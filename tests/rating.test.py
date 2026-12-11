@@ -20,6 +20,7 @@ Run: python tests/rating.test.py
 """
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -53,7 +54,11 @@ def stats(posts=40, measured=None, readable=100, baseline=30.0,
 
 def main():
     GROUP = {"name": "A Room", "is_demo": False}
-    recent = "2026-10-17 10:00:00"      # the day before "now" below
+    # The day before the clock this test actually runs on. A fixed date goes
+    # stale once it is older than STALE_DAYS, and then every busy room is
+    # judged dead for being quiet.
+    recent = (datetime.now(timezone.utc) - timedelta(days=1)).strftime(
+        "%Y-%m-%d %H:%M:%S")
     NOW = None                          # real clock; the fixtures are recent
 
     print("a busy, readable room")

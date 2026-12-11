@@ -1,0 +1,7 @@
+{# Self-hosted faces, so the first paint does not wait on a third-party
+   stylesheet. font-display: swap is on the @font-face rules. These two are
+   the latin files the first screen draws; the other subsets load from the
+   stylesheet only if a character needs them. crossorigin has to be here:
+   a font request is anonymous-CORS, and a preload without it is fetched twice. #}
+<link rel="preload" href="{{ url_for('static', filename='fonts/fraunces-latin.woff2') }}" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{{ url_for('static', filename='fonts/inter-latin.woff2') }}" as="font" type="font/woff2" crossorigin>
