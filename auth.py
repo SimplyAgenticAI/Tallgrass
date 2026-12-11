@@ -15,6 +15,7 @@ browser session, which is why it is exempt from CSRF rather than a hole in it.
 import functools
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -27,7 +28,13 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import db
 
+log = logging.getLogger("tallgrass.auth")
+
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# How long a mailbox-confirmation link stays usable. Long enough to read it
+# on another device, short enough that a link found later is dead.
+EMAIL_CONFIRM_TTL = 3 * 24 * 3600
 
 MIN_PASSWORD_LENGTH = 10
 
@@ -151,10 +158,12 @@ def user_for_api_key(raw):
 
 
 def admin_emails():
-    """Addresses that should always hold admin, from ADMIN_EMAILS.
+    """Addresses that should hold admin, from ADMIN_EMAILS.
 
-    Applied at sign-in as well as registration, so an existing account can be
-    promoted by setting the variable and signing in again — no SQL required.
+    Not applied at signup. Registering the address is not proof the person
+    can read the mailbox, so a stranger who signs up first would become the
+    operator. Promotion happens at sign-in, and only after the address has
+    been confirmed.
     """
     raw = os.environ.get("ADMIN_EMAILS", "")
     return {part.strip().lower() for part in raw.split(",") if part.strip()}
@@ -198,11 +207,11 @@ def create_user(email, password, username=None):
             if taken:
                 return None, "That username is taken."
 
-        # The first account on an instance is its owner, and any address in
-        # ADMIN_EMAILS is too. Admins are never metered — the person running
-        # the thing should not be told they've hit a plan limit.
+        # The first account on an instance is its owner. Admins are never
+        # metered. An address listed in ADMIN_EMAILS is not granted here:
+        # that happens at sign-in, and only once the mailbox is confirmed.
         first_account = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"] == 0
-        is_admin = 1 if (first_account or email in admin_emails()) else 0
+        is_admin = 1 if first_account else 0
 
         try:
             conn.execute(
@@ -363,16 +372,93 @@ def verify_user(email, password, ip=None):
     _ATTEMPTS.pop(email, None)
     if ip:
         _IP_ATTEMPTS.pop(ip, None)
-    user = dict(row)
-
-    # Promote on sign-in too, so adding an address to ADMIN_EMAILS takes
-    # effect for an account that already exists.
-    if email in admin_emails() and not user.get("is_admin"):
-        with db.get_db() as conn:
-            conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user["id"],))
-        user["is_admin"] = 1
-
+    user = promote_admin_if_verified(dict(row))
     return user, None
+
+
+def promote_admin_if_verified(user):
+    """Grant admin when this confirmed address is listed in ADMIN_EMAILS.
+
+    Signup never does this. An unverified account stays a normal account
+    even if the address is on the list, so registering it first is not enough.
+    """
+    if not user or user.get("is_admin"):
+        return user
+    if user.get("email") not in admin_emails():
+        return user
+    if not user.get("email_verified"):
+        return user
+    with db.get_db() as conn:
+        conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user["id"],))
+    user["is_admin"] = 1
+    return user
+
+
+def email_confirm_token(user):
+    """A signed link payload. The mailbox is not confirmed until it is opened
+    by a browser that is already signed in as this account."""
+    ts = int(time.time())
+    msg = "%s\n%s\n%s" % (user["id"], user["email"], ts)
+    sig = hmac.new(get_secret_key().encode("utf-8"), msg.encode("utf-8"),
+                   hashlib.sha256).hexdigest()
+    return "%s.%s.%s" % (user["id"], ts, sig)
+
+
+def confirm_email(token):
+    """Mark the address verified. Returns (user_dict, error).
+
+    Does not look at the session. The route does, so a person who merely
+    received the link cannot confirm an account they are not signed in as.
+    """
+    try:
+        user_id_s, ts_s, sig = (token or "").split(".", 2)
+        user_id = int(user_id_s)
+        ts = int(ts_s)
+    except ValueError:
+        return None, "That confirmation link is not valid."
+    now = time.time()
+    if ts > now + 60 or now - ts > EMAIL_CONFIRM_TTL:
+        return None, "That confirmation link has expired."
+    with db.get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        return None, "That confirmation link is not valid."
+    user = dict(row)
+    msg = "%s\n%s\n%s" % (user["id"], user["email"], ts)
+    expected = hmac.new(get_secret_key().encode("utf-8"), msg.encode("utf-8"),
+                        hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return None, "That confirmation link is not valid."
+    with db.get_db() as conn:
+        conn.execute(
+            "UPDATE users SET email_verified = 1 WHERE id = ?", (user_id,))
+    user["email_verified"] = 1
+    return promote_admin_if_verified(user), None
+
+
+def mail_admin_confirmation(user, root):
+    """Ask this address to confirm, when it is listed for admin.
+
+    Failure to send does not fail signup. The account stays a normal one
+    until the link is opened. The token is not written to the log.
+    """
+    if not user or user.get("is_admin"):
+        return
+    if user.get("email") not in admin_emails():
+        return
+    try:
+        import mailer
+        token = email_confirm_token(user)
+        link = root.rstrip("/") + "/verify-email/" + token
+        sent, error = mailer.send(
+            user["email"],
+            "Confirm your email",
+            "Confirm this address to finish setting up your account.\n\n"
+            "Sign in, then open this link:\n%s\n" % link)
+        if not sent:
+            log.warning("admin confirmation email was not sent: %s", error)
+    except Exception:                         # noqa: BLE001
+        log.warning("admin confirmation email failed", exc_info=True)
 
 
 def rotate_api_key(user_id):
@@ -383,6 +469,26 @@ def rotate_api_key(user_id):
             (prefix, key_hash, user_id),
         )
     return raw
+
+
+def _bump_session_version(conn, user_id):
+    """Invalidate every other browser. Returns the new version.
+
+    The browser that is making this change, if it is this account, keeps the
+    new value so it is not signed out by its own password update.
+    """
+    conn.execute(
+        "UPDATE users SET session_version = COALESCE(session_version, 0) + 1 "
+        "WHERE id = ?", (user_id,))
+    row = conn.execute(
+        "SELECT session_version FROM users WHERE id = ?", (user_id,)).fetchone()
+    version = row["session_version"] if row else 0
+    try:
+        if session.get("user_id") == user_id:
+            session["session_version"] = version
+    except RuntimeError:
+        pass
+    return version
 
 
 def set_password(user_id, password):
@@ -400,6 +506,7 @@ def set_password(user_id, password):
             "UPDATE password_resets SET used_at = CURRENT_TIMESTAMP "
             "WHERE user_id = ? AND used_at IS NULL", (user_id,),
         )
+        _bump_session_version(conn, user_id)
     return None
 
 
@@ -529,6 +636,7 @@ def consume_reset_token(raw, password):
             "UPDATE password_resets SET used_at = CURRENT_TIMESTAMP "
             "WHERE user_id = ? AND used_at IS NULL", (row["user_id"],),
         )
+        _bump_session_version(conn, row["user_id"])
 
     # Whoever was locked out is now the one who can get in. Clearing the
     # failed-attempt counter stops the throttle from meeting them at the door
@@ -548,6 +656,7 @@ def consume_reset_token(raw, password):
 def login_session(user):
     session.clear()                      # drop any pre-login fixation attempt
     session["user_id"] = user["id"]
+    session["session_version"] = user.get("session_version") or 0
     session.permanent = True
 
 
@@ -568,6 +677,13 @@ def current_user():
                 "SELECT * FROM users WHERE id = ?", (user_id,)
             ).fetchone()
         if row:
+            # A password change bumps this. A cookie from before that still
+            # carries the old number and is no longer this account.
+            wanted = row["session_version"] or 0
+            if session.get("session_version", 0) != wanted:
+                session.clear()
+                g.user = None
+                return g.user
             g.user = dict(row)
         else:
             session.clear()              # account deleted underneath the session

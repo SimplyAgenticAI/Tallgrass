@@ -320,18 +320,119 @@ def main():
     auth._SIGNUPS.clear()
 
     print()
-    print("ADMIN_EMAILS promotes an account that already exists")
+    print("ADMIN_EMAILS does not grant admin until the mailbox is confirmed")
     check("member is not admin yet",
           bool(auth.verify_user("member@example.com", GOOD_PASSWORD)[0]["is_admin"]),
           False)
-    os.environ["ADMIN_EMAILS"] = "member@example.com, someone@else.com"
-    promoted, _ = auth.verify_user("member@example.com", GOOD_PASSWORD)
-    check("signing in applies it", bool(promoted["is_admin"]), True)
+    os.environ["ADMIN_EMAILS"] = "listed@example.com, someone@else.com"
+    created, create_error = auth.create_user(
+        "listed@example.com", GOOD_PASSWORD, "listedname")
+    check("signing up as a listed address works", create_error, None)
+    check("but the new account is not admin", bool(created["is_admin"]), False)
+    listed, _ = auth.verify_user("listed@example.com", GOOD_PASSWORD)
+    check("and signing in does not promote it either", bool(listed["is_admin"]), False)
+    unsigned = appmod.app.test_client()
+    token = auth.email_confirm_token(listed)
+    waiting = unsigned.get("/verify-email/" + token)
+    check("opening the link signed out does not confirm it",
+          b"Sign in with that account" in waiting.data, True)
+    check("the account is still not admin",
+          bool(auth.verify_user("listed@example.com", GOOD_PASSWORD)[0]["is_admin"]),
+          False)
+    holder = appmod.app.test_client()
+    with holder.session_transaction() as sess:
+        sess["user_id"] = listed["id"]
+        sess["session_version"] = listed.get("session_version") or 0
+    opened = holder.get("/verify-email/" + token)
+    check("opening it while signed in is accepted", opened.status_code, 302)
+    promoted, _ = auth.verify_user("listed@example.com", GOOD_PASSWORD)
+    check("signing in after that promotes the account", bool(promoted["is_admin"]), True)
     with db.get_db() as conn:
         stored = conn.execute("SELECT is_admin FROM users WHERE email = ?",
-                              ("member@example.com",)).fetchone()["is_admin"]
+                              ("listed@example.com",)).fetchone()["is_admin"]
     check("and it is persisted, not just returned", bool(stored), True)
     os.environ.pop("ADMIN_EMAILS", None)
+
+    print()
+    print("a password change signs out the other sessions")
+    first = appmod.app.test_client()
+    other_browser = appmod.app.test_client()
+    with first.session_transaction() as sess:
+        sess["user_id"] = user["id"]
+        sess["session_version"] = 0
+        sess["csrf_token"] = "pw-token"
+    with other_browser.session_transaction() as sess:
+        sess["user_id"] = user["id"]
+        sess["session_version"] = 0
+    changed = first.post("/api/account/password",
+                         json={"current": GOOD_PASSWORD,
+                               "new": "another-long-passphrase"},
+                         headers={"X-CSRF-Token": "pw-token"})
+    check("the change is accepted", changed.status_code, 200)
+    check("this browser stays signed in", first.get("/settings").status_code, 200)
+    check("the other browser does not", other_browser.get("/settings").status_code, 302)
+    # Put the original password back so the rest of the file still knows it.
+    auth._ATTEMPTS.clear()
+    auth.set_password(user["id"], GOOD_PASSWORD)
+
+    print()
+    print("login will not bounce to another site")
+
+    def login_next(target):
+        client = appmod.app.test_client()
+        form = client.get("/login").get_data(as_text=True)
+        tok = re.search(r'name="csrf_token" value="([^"]+)"', form).group(1)
+        return client.post("/login", data={
+            "email": "member@example.com",
+            "password": GOOD_PASSWORD,
+            "csrf_token": tok,
+        }, query_string={"next": target})
+
+    bounced = login_next("/\\evil.com")
+    check("a backslash host is not followed",
+          "evil.com" in bounced.headers.get("Location", ""), False)
+    check("it stays on this site",
+          bounced.headers.get("Location", "").startswith("/"), True)
+    encoded = login_next("/%2f%2fevil.com")
+    check("an encoded protocol-relative path is not followed",
+          "evil.com" in encoded.headers.get("Location", ""), False)
+    plain = login_next("//evil.com")
+    check("a protocol-relative path is not followed",
+          "evil.com" in plain.headers.get("Location", ""), False)
+    home = login_next("/settings")
+    check("a normal path is followed",
+          home.headers.get("Location", "").endswith("/settings"), True)
+
+    print()
+    print("saving a post requires that it be yours")
+    with db.get_db() as conn:
+        conn.execute(
+            "INSERT INTO posts (user_id, fb_post_id, body) VALUES (?, ?, ?)",
+            (user["id"], "owner-post-1", "hello"))
+        post_id = conn.execute(
+            "SELECT id FROM posts WHERE fb_post_id = ?",
+            ("owner-post-1",)).fetchone()["id"]
+        owner_version = conn.execute(
+            "SELECT session_version FROM users WHERE id = ?",
+            (user["id"],)).fetchone()["session_version"]
+    member_id = auth.verify_user("member@example.com", GOOD_PASSWORD)[0]["id"]
+    stranger = appmod.app.test_client()
+    with stranger.session_transaction() as sess:
+        sess["user_id"] = member_id
+        sess["session_version"] = 0
+        sess["csrf_token"] = "save-token"
+    stolen = stranger.post("/api/save/%d" % post_id,
+                           headers={"X-CSRF-Token": "save-token"})
+    check("someone else's post is not saved", stolen.status_code, 404)
+    owner_client = appmod.app.test_client()
+    with owner_client.session_transaction() as sess:
+        sess["user_id"] = user["id"]
+        sess["session_version"] = owner_version or 0
+        sess["csrf_token"] = "save-token"
+    kept = owner_client.post("/api/save/%d" % post_id,
+                             headers={"X-CSRF-Token": "save-token"})
+    check("the owner can save it", kept.status_code, 200)
+    check("and it is marked saved", kept.get_json()["saved"], True)
 
     print()
     print("changing a password replaces the hash and enforces the minimum")
@@ -370,8 +471,13 @@ def main():
     # login_required answers 401 and the CSRF check never runs — which is a
     # perfectly good answer, but not the one under test here.
     client = appmod.app.test_client()
+    with db.get_db() as conn:
+        owner_version = conn.execute(
+            "SELECT session_version FROM users WHERE id = ?",
+            (user["id"],)).fetchone()["session_version"]
     with client.session_transaction() as sess:
         sess["user_id"] = user["id"]
+        sess["session_version"] = owner_version or 0
         sess["csrf_token"] = "known-token"
     posted = client.post("/api/username", json={"username": "hollowmere"},
                          headers={"X-CSRF-Token": "known-token"})

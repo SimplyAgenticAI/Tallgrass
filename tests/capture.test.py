@@ -315,6 +315,46 @@ def main():
     check("but still reads a real CDN link", ok, True)
 
     print()
+    print("the fetch connects to the address it already checked")
+    # A name can answer with a public address for the check and a private
+    # one for the connection. The socket has to use the first answer.
+    import socket as socketmod
+    seen = []
+    lookups = {"n": 0}
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        lookups["n"] += 1
+        # 203.0.113.0/24 is reserved, so the checker would refuse it before
+        # any socket exists. 8.8.8.8 is a public address.
+        ip = "8.8.8.8" if lookups["n"] == 1 else "127.0.0.1"
+        return [(socketmod.AF_INET, socketmod.SOCK_STREAM, 0, "", (ip, port))]
+
+    def fake_connect(address, timeout=None):
+        seen.append(address)
+        raise TimeoutError("stop before the request is sent")
+
+    real_getaddrinfo = socketmod.getaddrinfo
+    real_connect = socketmod.create_connection
+    socketmod.getaddrinfo = fake_getaddrinfo
+    socketmod.create_connection = fake_connect
+    try:
+        try:
+            remix._fetch_image("https://cdn.example/pic.jpg")
+        except (remix._BlockedURL, TimeoutError, OSError):
+            pass
+        except Exception as exc:
+            # urllib wraps the socket error. The address was still the one
+            # we pinned, which is what the assertions below check.
+            if "stop before the request" not in str(exc):
+                raise
+    finally:
+        socketmod.getaddrinfo = real_getaddrinfo
+        socketmod.create_connection = real_connect
+    check("it connected to the public address from the first lookup",
+          seen[:1], [("8.8.8.8", 443)])
+    check("and did not look the name up again", lookups["n"], 1)
+
+    print()
     print("deliberate HTTP answers are not swallowed as crashes")
     # The handler must pass HTTPExceptions straight through, or every 404 and
     # 401 in the app would start reporting itself as an internal error.

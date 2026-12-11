@@ -145,6 +145,32 @@ def main():
           None in [v for v in ages.values()], True)
 
     print()
+    print("scoring an unchanged account does not score it twice")
+    appmod._LIGHT_CACHE.clear()
+    calls = {"n": 0}
+    real_score = outliers.score_posts
+
+    def counting_score(posts, weights=None):
+        calls["n"] += 1
+        return real_score(posts, weights)
+
+    outliers.score_posts = counting_score
+    try:
+        first = appmod._scored_light(user_id=uid)
+        second = appmod._scored_light(user_id=uid)
+        check("the second pass reuses the first", calls["n"], 1)
+        check("and the rows are the same", second, first)
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE posts SET likes = likes + 1 WHERE user_id = ? AND id = "
+                "(SELECT MIN(id) FROM posts WHERE user_id = ?)", (uid, uid))
+        appmod._scored_light(user_id=uid)
+        check("a changed post is scored again", calls["n"], 2)
+    finally:
+        outliers.score_posts = real_score
+        appmod._LIGHT_CACHE.clear()
+
+    print()
     print("assets are cached, pages are not")
     html = client.get("/settings").get_data(as_text=True)
     check("the stylesheet URL carries the version",

@@ -93,6 +93,118 @@ def main():
     check("with their count", summary[0]["calls"], billing.AI_LIMITS["free"])
 
     print()
+    print("the snapshot uses SQLite's backup API, off the request")
+    import threading
+    backup_calls = {"n": 0}
+    real_copy = backup._copy_database
+
+    def counting_copy(source, dest):
+        backup_calls["n"] += 1
+        return real_copy(source, dest)
+
+    backup._copy_database = counting_copy
+    try:
+        path, error = backup.run()
+    finally:
+        backup._copy_database = real_copy
+    check("the backup API was used", backup_calls["n"] >= 1, True)
+    check("and the snapshot still wrote", error, None)
+
+    started = threading.Event()
+
+    def fake_run():
+        started.ident = threading.get_ident()
+        started.set()
+        return None, "skipped"
+
+    real_run = backup.run
+    real_latest = backup.latest
+    backup.latest = lambda: None
+    backup.run = fake_run
+    try:
+        appmod._daily_backup()
+        check("the copy is handed to another thread", started.wait(2), True)
+        check("and that thread is not the request",
+              started.ident != threading.get_ident(), True)
+    finally:
+        backup.run = real_run
+        backup.latest = real_latest
+        import time as _time
+        _time.sleep(0.05)
+        try:
+            appmod._backup_lock.release()
+        except RuntimeError:
+            pass
+
+    print()
+    print("off-site upload stays off until it is configured")
+    warnings = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            warnings.append(record.getMessage())
+
+    blog = logging.getLogger("tallgrass.backup")
+    blog.addHandler(Grab())
+    blog.setLevel(logging.WARNING)
+    for key in ("BACKUP_S3_BUCKET", "BACKUP_S3_ENDPOINT",
+                "BACKUP_S3_ACCESS_KEY_ID", "BACKUP_S3_SECRET_ACCESS_KEY"):
+        os.environ.pop(key, None)
+    try:
+        check("nothing is uploaded", backup.maybe_upload(backup.latest()), False)
+        check("and the warning names the settings, not a secret",
+              any("BACKUP_S3_BUCKET" in message for message in warnings), True)
+    finally:
+        blog.removeHandler(Grab())
+
+    captured = {}
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None):
+            captured["host"] = host
+            captured["port"] = port
+
+        def request(self, method, path, body=None, headers=None):
+            captured["method"] = method
+            captured["path"] = path
+            captured["headers"] = headers
+            captured["body"] = body
+
+        def getresponse(self):
+            class Resp:
+                status = 200
+                def read(self):
+                    return b""
+            return Resp()
+
+        def close(self):
+            pass
+
+    os.environ["BACKUP_S3_BUCKET"] = "tallgrass-backups"
+    os.environ["BACKUP_S3_ENDPOINT"] = "https://example.r2.cloudflarestorage.com"
+    os.environ["BACKUP_S3_ACCESS_KEY_ID"] = "test-key-id"
+    os.environ["BACKUP_S3_SECRET_ACCESS_KEY"] = "test-secret-value"
+    try:
+        cfg = backup.s3_config()
+        status = backup._put_object(
+            cfg, "backups/outlier-test.db.gz", b"snapshot-bytes",
+            connection_class=FakeConn)
+        check("a configured upload is sent", status, 200)
+        check("to the bucket and object we named",
+              captured["path"], "/tallgrass-backups/backups/outlier-test.db.gz")
+        check("the secret is not in the URL",
+              "test-secret-value" in captured["path"], False)
+        joined = " ".join(captured["headers"].values())
+        check("nor in the headers", "test-secret-value" in joined, False)
+        check("the request is signed",
+              captured["headers"]["Authorization"].startswith("AWS4-HMAC-SHA256 "),
+              True)
+    finally:
+        for key in ("BACKUP_S3_BUCKET", "BACKUP_S3_ENDPOINT",
+                    "BACKUP_S3_ACCESS_KEY_ID", "BACKUP_S3_SECRET_ACCESS_KEY"):
+            os.environ.pop(key, None)
+
+    print()
     print("the database is copied, and the copies are real")
     for _ in range(3):
         path, error = backup.run()

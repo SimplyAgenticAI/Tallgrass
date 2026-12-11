@@ -283,9 +283,16 @@ def main():
 
     print()
     print("only an admin can mint a link for somebody else")
+    def session_version(user_id):
+        with db.get_db() as conn:
+            return conn.execute(
+                "SELECT session_version FROM users WHERE id = ?",
+                (user_id,)).fetchone()["session_version"] or 0
+
     stranger = appmod.app.test_client()
     with stranger.session_transaction() as sess:
         sess["user_id"] = locked["id"]          # a normal, non-admin account
+        sess["session_version"] = session_version(locked["id"])
         sess["csrf_token"] = "t"
     denied = stranger.post("/api/admin/reset-link",
                            json={"email": "owner@example.com"},
@@ -295,6 +302,7 @@ def main():
     boss = appmod.app.test_client()
     with boss.session_transaction() as sess:
         sess["user_id"] = owner["id"]           # first account, so admin
+        sess["session_version"] = session_version(owner["id"])
         sess["csrf_token"] = "t"
     issued = boss.post("/api/admin/reset-link",
                        json={"email": "locked@example.com"},
