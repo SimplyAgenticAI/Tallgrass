@@ -5,9 +5,10 @@ snapshot, no dump and no export of it anywhere — a corrupted file or a deleted
 disk took every account's work with it, and it was the only failure on the
 list that could not be undone.
 
-VACUUM INTO rather than copying the file: it takes a consistent snapshot of a
-live database, which `cp` does not. A copy taken mid-write is a copy of a
-half-written database, and the moment you need it is the moment you find out.
+SQLite's backup API rather than copying the file: it takes a consistent
+snapshot of a live database, which `cp` does not. A copy taken mid-write is a
+copy of a half-written database, and the moment you need it is the moment you
+find out.
 
 READ THIS BEFORE TRUSTING IT
 ----------------------------
@@ -26,11 +27,15 @@ deliberately a decision somebody makes with their hands.
 
 import glob
 import gzip
+import hashlib
+import hmac
 import logging
 import os
 import shutil
 import sqlite3
 import time
+from datetime import datetime, timezone
+from urllib.parse import quote, urlparse
 
 import db
 
@@ -155,10 +160,9 @@ def run():
             "Old snapshots have already been pruned, so the database itself is "
             "what is filling the disk." % (free // 1048576, needed // 1048576))
 
-    # VACUUM INTO refuses to overwrite, and the stamp is only accurate to the
-    # second — so pressing "Back up now" in the same second as the automatic
-    # one failed with "output file already exists". A suffix rather than a
-    # finer clock, because the name is meant to be readable.
+    # The stamp is only accurate to the second, so pressing "Back up now" in
+    # the same second as the automatic one would collide. A suffix rather than
+    # a finer clock, because the name is meant to be readable.
     target = os.path.join(BACKUP_DIR, "outlier-%s%s" % (_stamp(), SUFFIX))
     attempt = 1
     while os.path.exists(target) and attempt < 100:
@@ -166,24 +170,29 @@ def run():
                               "outlier-%s-%d%s" % (_stamp(), attempt, SUFFIX))
         attempt += 1
 
-    # VACUUM INTO writes a real database file; it cannot write into a gzip
+    # The backup API writes a real database file; it cannot write into a gzip
     # stream. So the snapshot is taken uncompressed next to its final name and
     # compressed straight afterwards, and the uncompressed one is removed
     # whatever happens — a half-finished pair on a disk this small is the
     # problem this whole change is about.
     raw = target[:-3]                          # ".db.gz" -> ".db"
+    source = None
+    dest = None
     try:
         # A separate connection, so this cannot inherit a transaction.
-        conn = sqlite3.connect(db.DB_PATH, timeout=30)
-        try:
-            # The quoting is ours, not a caller's — target is built above from
-            # a timestamp, never from input.
-            conn.execute("VACUUM INTO ?", (raw,))
-        finally:
-            conn.close()
+        # backup() copies pages under a read lock: a consistent snapshot,
+        # not a copy of a file that is mid-write.
+        source = sqlite3.connect(db.DB_PATH, timeout=30)
+        dest = sqlite3.connect(raw)
+        _copy_database(source, dest)
     except Exception as exc:                  # noqa: BLE001 - reported, not raised
         _remove(raw)
         return None, "Backup failed: %s" % exc
+    finally:
+        if dest is not None:
+            dest.close()
+        if source is not None:
+            source.close()
 
     try:
         with open(raw, "rb") as plain, gzip.open(target, "wb", compresslevel=6) as gz:
@@ -204,7 +213,13 @@ def run():
         return None, "The snapshot was written but then removed by retention."
     log.info("backup written: %s (%d bytes compressed, database is %d bytes)",
              target, size, _db_bytes())
+    maybe_upload(target)
     return target, None
+
+
+def _copy_database(source, dest):
+    """Consistent page copy. Tests replace this to prove the API is the path."""
+    source.backup(dest)
 
 
 def _remove(path):
@@ -293,6 +308,132 @@ def latest():
     """Path of the newest snapshot, or None."""
     paths = _by_age()
     return paths[-1] if paths else None
+
+
+def s3_config():
+    """Off-site target, or None when it is not configured.
+
+    Cloudflare R2 and other S3-compatible stores use the same four values.
+    Nothing here has a default credential. An empty value is the same as
+    unset. The region defaults to "auto", which is what R2 expects.
+    """
+    bucket = os.environ.get("BACKUP_S3_BUCKET", "").strip()
+    endpoint = os.environ.get("BACKUP_S3_ENDPOINT", "").strip().rstrip("/")
+    key_id = os.environ.get("BACKUP_S3_ACCESS_KEY_ID", "").strip()
+    secret = os.environ.get("BACKUP_S3_SECRET_ACCESS_KEY", "").strip()
+    if not (bucket and endpoint and key_id and secret):
+        return None
+    return {
+        "bucket": bucket,
+        "endpoint": endpoint,
+        "key_id": key_id,
+        "secret": secret,
+        "region": os.environ.get("BACKUP_S3_REGION", "").strip() or "auto",
+    }
+
+
+def _sign(key, message):
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    if isinstance(message, str):
+        message = message.encode("utf-8")
+    return hmac.new(key, message, hashlib.sha256).digest()
+
+
+def _signing_key(secret, day, region):
+    key = _sign("AWS4" + secret, day)
+    key = _sign(key, region)
+    key = _sign(key, "s3")
+    return _sign(key, "aws4_request")
+
+
+def _put_object(cfg, object_key, data, now=None, connection_class=None):
+    """PUT one object. Raises on a non-2xx response. Returns the status."""
+    import http.client
+
+    parsed = urlparse(cfg["endpoint"])
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise ValueError("BACKUP_S3_ENDPOINT must be an http(s) URL")
+    host = parsed.hostname
+    if parsed.port:
+        host = "%s:%s" % (parsed.hostname, parsed.port)
+    parts = [cfg["bucket"]] + [part for part in object_key.split("/") if part]
+    path = "/" + "/".join(quote(part, safe="") for part in parts)
+    payload_hash = hashlib.sha256(data).hexdigest()
+    moment = now or datetime.now(timezone.utc)
+    amz_date = moment.strftime("%Y%m%dT%H%M%SZ")
+    day = moment.strftime("%Y%m%d")
+    headers = {
+        "host": host,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+    }
+    signed_names = ";".join(sorted(headers))
+    canonical_headers = "".join(
+        "%s:%s\n" % (name, headers[name]) for name in sorted(headers))
+    canonical = "\n".join((
+        "PUT", path, "", canonical_headers, signed_names, payload_hash))
+    scope = "%s/%s/s3/aws4_request" % (day, cfg["region"])
+    to_sign = "\n".join((
+        "AWS4-HMAC-SHA256", amz_date, scope,
+        hashlib.sha256(canonical.encode("utf-8")).hexdigest()))
+    signature = hmac.new(
+        _signing_key(cfg["secret"], day, cfg["region"]),
+        to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    authorization = (
+        "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s"
+        % (cfg["key_id"], scope, signed_names, signature))
+    header_out = {
+        "Host": host,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+        "Authorization": authorization,
+        "Content-Length": str(len(data)),
+    }
+    cls = connection_class
+    if cls is None:
+        cls = (http.client.HTTPSConnection if parsed.scheme == "https"
+               else http.client.HTTPConnection)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn = cls(parsed.hostname, port, timeout=60)
+    try:
+        conn.request("PUT", path, body=data, headers=header_out)
+        response = conn.getresponse()
+        status = response.status
+        response.read()
+    finally:
+        conn.close()
+    if status < 200 or status >= 300:
+        raise RuntimeError("off-site store answered %s" % status)
+    return status
+
+
+def maybe_upload(path):
+    """Copy a finished snapshot off this disk, when that is configured.
+
+    Returns True when the upload succeeded. When the settings are absent the
+    snapshot stays where it is and a warning is logged. The secret is never
+    logged.
+    """
+    cfg = s3_config()
+    if cfg is None:
+        log.warning(
+            "off-site backup is not configured (BACKUP_S3_BUCKET, "
+            "BACKUP_S3_ENDPOINT, BACKUP_S3_ACCESS_KEY_ID, "
+            "BACKUP_S3_SECRET_ACCESS_KEY). The snapshot stays on this disk.")
+        return False
+    if not path or not os.path.exists(path):
+        log.warning("off-site upload skipped, snapshot file is missing")
+        return False
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+        _put_object(cfg, "backups/" + os.path.basename(path), data)
+    except Exception as exc:                  # noqa: BLE001
+        log.warning("off-site upload failed: %s", exc)
+        return False
+    log.info("off-site backup stored: %s", os.path.basename(path))
+    return True
 
 
 def restore_to(path, dest):

@@ -6,6 +6,7 @@ its engagement profile and produces variants on different angles.
 """
 
 import os
+import threading
 import urllib.request
 
 import aicost
@@ -745,6 +746,50 @@ class _BlockedURL(Exception):
     """A URL the server must not fetch."""
 
 
+# Hosts already resolved for the fetch on this thread. The connection uses
+# the address stored here, so a second DNS answer cannot point it somewhere
+# else between the check and the socket.
+_fetch_pins = threading.local()
+
+
+def _address_is_blocked(address):
+    return (address.is_private or address.is_loopback or address.is_link_local
+            or address.is_reserved or address.is_multicast
+            or address.is_unspecified)
+
+
+def _public_ip(hostname, port):
+    """One public address for this host, remembered for the open that follows.
+
+    Every resolved address is checked. One private answer is enough to refuse
+    the name. The address we keep is the one the socket will connect to.
+    """
+    import ipaddress
+    import socket
+
+    pins = getattr(_fetch_pins, "pins", None)
+    if pins is not None and hostname in pins:
+        return pins[hostname]
+
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise _BlockedURL("that host could not be resolved")
+    if not infos:
+        raise _BlockedURL("that host could not be resolved")
+
+    chosen = None
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if _address_is_blocked(address):
+            raise _BlockedURL("that link points inside the server's own network")
+        if chosen is None:
+            chosen = info[4][0]
+    if pins is not None:
+        pins[hostname] = chosen
+    return chosen
+
+
 def _check_public_url(url):
     """Raise unless this points at a public host over http(s).
 
@@ -756,10 +801,9 @@ def _check_public_url(url):
 
     Checked by resolved ADDRESS rather than by hostname, because a name the
     attacker controls can point anywhere, and re-checked on every redirect
-    for the same reason.
+    for the same reason. The address is kept and the socket connects to it,
+    so a later lookup cannot swap in a private one.
     """
-    import ipaddress
-    import socket
     from urllib.parse import urlparse
 
     parsed = urlparse(url or "")
@@ -769,21 +813,90 @@ def _check_public_url(url):
     if not parsed.hostname:
         raise _BlockedURL("that link has no host")
 
-    try:
-        infos = socket.getaddrinfo(parsed.hostname, parsed.port or
-                                   (443 if parsed.scheme == "https" else 80))
-    except socket.gaierror:
-        raise _BlockedURL("that host could not be resolved")
-
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        # Loopback, link-local (the metadata endpoint), private ranges,
-        # reserved and multicast are all off limits.
-        if (address.is_private or address.is_loopback or address.is_link_local
-                or address.is_reserved or address.is_multicast
-                or address.is_unspecified):
-            raise _BlockedURL("that link points inside the server's own network")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    _public_ip(parsed.hostname, port)
     return url
+
+
+def _open_pinned(host, port, pin, timeout, tls):
+    """Connect to `pin`, then refuse the socket if that is not who answered."""
+    import ipaddress
+    import socket
+    import ssl
+
+    raw = socket.create_connection((pin, port), timeout)
+    try:
+        peer = raw.getpeername()[0]
+        if peer.startswith("::ffff:"):
+            peer = peer.split("::ffff:", 1)[1]
+        if peer != pin:
+            raise _BlockedURL("the connection went to a different address")
+        if _address_is_blocked(ipaddress.ip_address(peer)):
+            raise _BlockedURL("that link points inside the server's own network")
+        if not tls:
+            return raw
+        if host.startswith("["):
+            name = host[1:].split("]", 1)[0]
+        else:
+            name = host.split(":", 1)[0]
+        return ssl.create_default_context().wrap_socket(raw, server_hostname=name)
+    except Exception:
+        try:
+            raw.close()
+        except Exception:                     # noqa: BLE001
+            pass
+        raise
+
+
+# urllib pulls http.client in. The connection classes subclass it so the
+# socket can be aimed at the address we already checked.
+import http.client as _http_client          # noqa: E402
+
+
+class _PinnedHTTPConnection(_http_client.HTTPConnection):
+    def __init__(self, host, port=None, timeout=_http_client.socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, pin=None):
+        super().__init__(host, port, timeout=timeout, source_address=source_address)
+        self._pin = pin
+
+    def connect(self):
+        self.sock = _open_pinned(self.host, self.port or 80, self._pin, self.timeout, False)
+
+
+class _PinnedHTTPSConnection(_http_client.HTTPSConnection):
+    def __init__(self, host, port=None, timeout=_http_client.socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, pin=None, context=None):
+        super().__init__(host, port, timeout=timeout, source_address=source_address,
+                         context=context)
+        self._pin = pin
+
+    def connect(self):
+        self.sock = _open_pinned(self.host, self.port or 443, self._pin, self.timeout, True)
+
+
+def _connection_factory(cls, pin):
+    def build(host, timeout=_http_client.socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
+        kwargs.pop("source_address", None)
+        return cls(host, timeout=timeout, pin=pin, **kwargs)
+    return build
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        from urllib.parse import urlparse
+        parsed = urlparse(req.full_url)
+        port = parsed.port or 80
+        ip = _public_ip(parsed.hostname, port)
+        return self.do_open(_connection_factory(_PinnedHTTPConnection, ip), req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        from urllib.parse import urlparse
+        parsed = urlparse(req.full_url)
+        port = parsed.port or 443
+        ip = _public_ip(parsed.hostname, port)
+        return self.do_open(_connection_factory(_PinnedHTTPSConnection, ip), req)
 
 
 class _NoPrivateRedirects(urllib.request.HTTPRedirectHandler):
@@ -803,13 +916,23 @@ def _fetch_image(url):
 
     Raises _BlockedURL for anything that should not be fetched, and whatever
     urllib raises for ordinary network failures.
+
+    The address checked above is the address the socket connects to. A name
+    that resolves to a public host for the check and a private one for the
+    connection never gets that second chance.
     """
-    _check_public_url(url)
-    opener = urllib.request.build_opener(_NoPrivateRedirects)
-    request = urllib.request.Request(url, headers={"User-Agent": "Tallgrass/1.0"})
-    with opener.open(request, timeout=VISION_TIMEOUT) as response:
-        media_type = (response.headers.get("Content-Type") or "image/jpeg").split(";")[0]
-        return response.read(VISION_MAX_BYTES + 1), media_type
+    _fetch_pins.pins = {}
+    try:
+        _check_public_url(url)
+        opener = urllib.request.build_opener(
+            _PinnedHTTPHandler, _PinnedHTTPSHandler, _NoPrivateRedirects)
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "Tallgrass/1.0"})
+        with opener.open(request, timeout=VISION_TIMEOUT) as response:
+            media_type = (response.headers.get("Content-Type") or "image/jpeg").split(";")[0]
+            return response.read(VISION_MAX_BYTES + 1), media_type
+    finally:
+        _fetch_pins.pins = None
 
 
 def _inline_image(url):

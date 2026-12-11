@@ -1,4 +1,5 @@
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -76,7 +77,7 @@ def _manifest_version(default="0.0.0"):
 #   APP_VERSION moves on every commit.
 #   The manifest version moves ONLY when something in extension/ moves — and
 #   when it does, that is the signal a store upload is owed.
-APP_VERSION = "33.7"
+APP_VERSION = "33.9"
 
 # What is actually PUBLISHED on the Chrome Web Store right now.
 #
@@ -196,25 +197,39 @@ if _repaired_notices:
 funnel.backfill_once()
 
 
-def _daily_backup():
-    """One snapshot a day, taken by whoever happens to be using the app.
+_backup_lock = threading.Lock()
 
-    No scheduler and no second process: a background thread on a single worker
-    is another thing to supervise, and Render's cron is a paid add-on. A check
-    on the way past costs one stat call and means the snapshot happens on any
-    day the app is used at all — which is every day it has data worth keeping.
+
+def _daily_backup():
+    """Start today's snapshot on a background thread, if one is due.
+
+    The check is a stat. The copy itself used to run inside the request that
+    happened to arrive first that day, so that visitor waited on a full
+    database backup. Render's cron is a paid add-on, so the trigger is still
+    a page view, and the work is not.
     """
     try:
         newest = backup.latest()
         if newest and (time.time() - os.path.getmtime(newest)) < 86400:
             return
-        path, error = backup.run()
-        if error:
-            log.warning("automatic backup failed: %s", error)
-        else:
-            log.info("automatic daily backup: %s", os.path.basename(path))
-    except Exception:                         # noqa: BLE001 - never break a page
-        pass
+    except Exception:                         # noqa: BLE001
+        return
+    if not _backup_lock.acquire(blocking=False):
+        return
+
+    def work():
+        try:
+            path, error = backup.run()
+            if error:
+                log.warning("automatic backup failed: %s", error)
+            elif path:
+                log.info("automatic daily backup: %s", os.path.basename(path))
+        except Exception:                     # noqa: BLE001 - never break a page
+            log.warning("automatic backup failed", exc_info=True)
+        finally:
+            _backup_lock.release()
+
+    threading.Thread(target=work, name="tallgrass-backup", daemon=True).start()
 
 # Signed sessions. Secure is off for localhost only — a Secure cookie is never
 # sent over plain HTTP, which would break local development entirely.
@@ -270,11 +285,11 @@ CSP = "; ".join((
     "frame-ancestors 'none'",
     "form-action 'self'",
     "script-src 'self'",
-    # Two named origins, for the typeface and nothing else. script-src is
-    # untouched and still strict, which is the half that actually matters:
-    # a stylesheet or a font file cannot execute.
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    "font-src 'self' https://fonts.gstatic.com",
+    # The typeface is self-hosted, so no third-party style or font origin.
+    # script-src is untouched and still strict, which is the half that
+    # actually matters: a stylesheet or a font file cannot execute.
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self'",
     "img-src 'self' data: https:",
     "connect-src 'self'",
 ))
@@ -291,7 +306,13 @@ def _stamp_static(endpoint, values):
     This relies on APP_VERSION being bumped with each change, which it is.
     """
     if endpoint == "static" and "filename" in values:
-        values["v"] = APP_VERSION
+        # Font preloads have to match the URL inside the stylesheet exactly,
+        # query string included, or the browser downloads the file twice.
+        # The faces are referenced from CSS as a plain path, so they stay
+        # unstamped. The stylesheet URL itself still changes with the version.
+        name = values.get("filename") or ""
+        if not str(name).startswith("fonts/"):
+            values["v"] = APP_VERSION
 
 
 @app.before_request
@@ -368,18 +389,54 @@ def add_cors_headers(response):
     return response
 
 
-def client_ip():
-    """The caller's address, as seen from behind Render's proxy.
+def _plausible_ip(value):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
-    remote_addr on a hosted instance is the proxy, so every visitor shares one
-    value and a per-address limit would throttle the whole internet at once.
-    X-Forwarded-For is a chain the client can prepend to, but the platform
-    appends the real peer last, so the final entry is the one to trust.
+
+def client_ip():
+    """The caller's address, one bucket per visitor.
+
+    Public traffic to a Render web service enters through Cloudflare, then
+    Render's load balancer. The socket peer is that proxy, so remote_addr is
+    shared by everyone and cannot be a per-visitor limit.
+
+    Cloudflare sets CF-Connecting-IP to the single address that connected to
+    its edge, and replaces a value the client sent. It also sets CF-Ray on
+    that same request, which is how we know the header came from Cloudflare
+    rather than from the caller. Render forwards both.
+
+    X-Forwarded-For is a chain. Render's proxy sets the first entry to the
+    client IP; addresses after it are proxy hops, and the last one is often
+    Cloudflare itself. Using the last hop would put every visitor in one
+    bucket. A client can also prepend to the chain before it reaches
+    Cloudflare, which appends rather than replacing, so the first entry is
+    only the fallback for when the Cloudflare visitor header is absent.
+
+    Off Render nothing overwrites these headers, so they are ignored and the
+    socket peer is used.
     """
+    remote = request.remote_addr or ""
+    if not os.environ.get("RENDER"):
+        return remote
+
+    # CF-Ray is present only once Cloudflare has handled the request.
+    # Without it, a caller who can reach the process directly could invent
+    # CF-Connecting-IP and pick their own bucket.
+    if request.headers.get("CF-Ray"):
+        connecting = (request.headers.get("CF-Connecting-IP") or "").strip()
+        if _plausible_ip(connecting):
+            return connecting
+
     forwarded = request.headers.get("X-Forwarded-For", "")
     if forwarded:
-        return forwarded.split(",")[-1].strip()
-    return request.remote_addr or ""
+        first = forwarded.split(",")[0].strip()
+        if _plausible_ip(first):
+            return first
+    return remote
 
 
 def _uid():
@@ -407,26 +464,82 @@ SCORING_COLUMNS = ("p.id, p.source_id, p.item_type, p.likes, p.comments, "
                    "p.is_demo, p.fb_post_id, p.parent_fb_id")
 
 
+# Light rows and their scores, per account. A page load used to read and
+# rank every post again. The stamp is a handful of aggregates, so a capture
+# or a delete misses the cache and an unchanged account does not. The minute
+# bucket keeps ages from freezing until the next write.
+_LIGHT_CACHE = {}
+_LIGHT_CACHE_MAX = 8
+
+
+def _posts_stamp(user_id):
+    with db.get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS n,
+                   COALESCE(MAX(id), 0) AS max_id,
+                   COALESCE(SUM(likes), 0) AS likes,
+                   COALESCE(SUM(comments), 0) AS comments,
+                   COALESCE(SUM(shares), 0) AS shares,
+                   COALESCE(SUM(IFNULL(video_plays, 0)), 0) AS plays,
+                   COALESCE(SUM(IFNULL(engagement_read, 0)), 0) AS readable,
+                   COALESCE(SUM(IFNULL(is_demo, 0)), 0) AS demos,
+                   COALESCE(MAX(posted_at), '') AS newest,
+                   COALESCE(MIN(posted_at), '') AS oldest
+            FROM posts WHERE user_id = ?
+            """, (user_id,)).fetchone()
+    return (row["n"], row["max_id"], row["likes"], row["comments"], row["shares"],
+            row["plays"], row["readable"], row["demos"], row["newest"],
+            row["oldest"], int(time.time() // 60))
+
+
+def _query_scoring_rows(user_id):
+    sql = ("SELECT %s FROM posts p WHERE p.user_id IS ? "
+           "ORDER BY p.posted_at DESC" % SCORING_COLUMNS)
+    with db.get_db() as conn:
+        return [dict(r) for r in conn.execute(sql, (user_id,)).fetchall()]
+
+
+def _light_bundle(user_id):
+    """(rows, scored) for this account, reused until the posts change."""
+    stamp = _posts_stamp(user_id)
+    hit = _LIGHT_CACHE.get(user_id)
+    if hit and hit[0] == stamp:
+        return hit[1], hit[2]
+    rows = _query_scoring_rows(user_id)
+    scored = outliers.score_posts(rows)
+    _LIGHT_CACHE[user_id] = (stamp, rows, scored)
+    while len(_LIGHT_CACHE) > _LIGHT_CACHE_MAX:
+        _LIGHT_CACHE.pop(next(iter(_LIGHT_CACHE)))
+    return rows, scored
+
+
 def _scoring_rows(source_id=None, user_id=None):
     """Everything needed to rank, and nothing else.
 
     Same rows as _fetch_posts and the same order, minus the text. Feed these
     to score_posts and the multiples are identical — scoring never looks at a
-    post's words.
+    post's words. Repeated calls for an unchanged account reuse the last read.
     """
     if user_id is None:
         user = auth.current_user()
         user_id = user["id"] if user else -1
 
-    sql = "SELECT %s FROM posts p WHERE p.user_id IS ?" % SCORING_COLUMNS
-    params = [user_id]
-    if source_id is not None:
-        sql += " AND p.source_id = ?"
-        params.append(source_id)
-    sql += " ORDER BY p.posted_at DESC"
+    rows, _scored = _light_bundle(user_id)
+    if source_id is None:
+        return rows
+    return [row for row in rows if row["source_id"] == source_id]
 
-    with db.get_db() as conn:
-        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+def _scored_light(source_id=None, user_id=None):
+    """score_posts of the light rows, from the same cache as _scoring_rows."""
+    if user_id is None:
+        user = auth.current_user()
+        user_id = user["id"] if user else -1
+    _rows, scored = _light_bundle(user_id)
+    if source_id is None:
+        return scored
+    return [row for row in scored if row["source_id"] == source_id]
 
 
 def _hydrate(scored_rows):
@@ -476,7 +589,7 @@ def _scored_post(post_id, scored=None):
     the same three lines with the heavy query in them; this is the one place
     they can share.
     """
-    scored = scored if scored is not None else outliers.score_posts(_scoring_rows())
+    scored = scored if scored is not None else _scored_light()
     row = next((s for s in scored if s["id"] == post_id), None)
     if not row:
         return None, scored
@@ -790,7 +903,7 @@ def feed():
     # Ranked from the light rows: every count, filter and sort below reads
     # only scoring output, so the words are not needed to work out what goes
     # on the page or in what order. They are fetched for the page itself.
-    scored = outliers.score_posts(_scoring_rows())
+    scored = _scored_light()
 
     real_count = sum(1 for s in scored if not s["is_demo"])
 
@@ -1593,7 +1706,7 @@ def library():
             "SELECT COUNT(*) AS n FROM remixes WHERE user_id = ?", (_uid(),)
         ).fetchone()["n"]
 
-    scored = outliers.score_posts(_scoring_rows())
+    scored = _scored_light()
     by_id = {s["id"]: s for s in scored}
     # Only what is actually saved gets its text — the rest was needed for the
     # medians and nothing else.
@@ -2454,8 +2567,7 @@ def _visitor_hash():
     There is no third-party analytics script anywhere in this app.
     """
     import hashlib
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    address = (forwarded.split(",")[0].strip() or request.remote_addr or "?")
+    address = client_ip() or "?"
     raw = f"{address}|{request.headers.get('User-Agent', '')}|{app.secret_key}"
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:32]
 
@@ -2496,6 +2608,32 @@ def track_visit(response):
 ALLOW_SIGNUPS = os.environ.get("ALLOW_SIGNUPS", "1") != "0"
 
 
+def _safe_next(target):
+    """True only for a same-site path.
+
+    A next value of /\\evil.com starts with a slash and does not start with
+    two, so the old check let it through. Browsers treat that backslash as
+    a host. Encoded slashes and backslashes are decoded before the same
+    rules run.
+    """
+    if not isinstance(target, str) or not target.startswith("/"):
+        return False
+    if target.startswith("//") or "\\" in target:
+        return False
+    if any(ch in target for ch in ("\t", "\r", "\n")):
+        return False
+    from urllib.parse import unquote
+    decoded = unquote(target)
+    if not decoded.startswith("/") or decoded.startswith("//") or "\\" in decoded:
+        return False
+    if any(ch in decoded for ch in ("\t", "\r", "\n")):
+        return False
+    head = decoded.split("?", 1)[0]
+    if ":" in head:
+        return False
+    return True
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if auth.current_user():
@@ -2504,19 +2642,20 @@ def login():
     error = None
     if request.method == "POST":
         user, error = auth.verify_user(
-            request.form.get("email"), request.form.get("password")
+            request.form.get("email"), request.form.get("password"),
+            ip=client_ip(),
         )
         if user:
             auth.login_session(user)
-            # Only accept a relative path, so ?next= cannot bounce a freshly
-            # signed-in user to another site.
+            # Only a same-site path. ?next=/\evil.com is not one.
             target = request.args.get("next", "")
-            if not target.startswith("/") or target.startswith("//"):
+            if not _safe_next(target):
                 target = url_for("feed")
             return redirect(target)
 
     return render_template(
         "login.html", error=error, allow_signups=ALLOW_SIGNUPS,
+        verify_note=None,
         # Set by a completed reset, so the page says the password changed
         # rather than leaving somebody to guess whether it took.
         reset_done=session.pop("reset_done", False),
@@ -2556,6 +2695,9 @@ def register():
                 # own captures invisible once everything is owner-scoped.
                 claimed = db.claim_unowned_data(user["id"])
                 auth.login_session(user)
+                if (not user.get("is_admin")
+                        and user["email"] in auth.admin_emails()):
+                    auth.mail_admin_confirmation(user, request.url_root)
                 session["fresh_api_key"] = user["api_key"]
                 session["claimed_rows"] = claimed
 
@@ -3489,9 +3631,14 @@ def api_change_password():
 
     # Re-authenticate before changing the credential, so a hijacked session
     # cannot lock the real owner out.
-    _, error = auth.verify_user(user["email"], body.get("current") or "")
+    _, error = auth.verify_user(
+        user["email"], body.get("current") or "", ip=client_ip())
     if error:
-        return jsonify({"ok": False, "error": "Current password is incorrect."}), 400
+        # A delay or an address cap is not a wrong password, and saying so
+        # would send the owner off to reset a password that was fine.
+        if error == "Email or password is incorrect.":
+            error = "Current password is incorrect."
+        return jsonify({"ok": False, "error": error}), 400
 
     error = auth.set_password(user["id"], body.get("new") or "")
     if error:
@@ -3929,10 +4076,43 @@ def api_capture():
 # ---------------------------------------------------------------- actions
 
 
+@app.route("/verify-email/<token>")
+def verify_email(token):
+    """Confirm the mailbox, but only for the account that is signed in.
+
+    The link proves the inbox. The session proves the password. Either one
+    alone would let the wrong person finish the other's signup.
+    """
+    try:
+        claimed = int((token or "").split(".", 1)[0])
+    except ValueError:
+        claimed = None
+    user = auth.current_user()
+    if not user or user["id"] != claimed:
+        return render_template(
+            "login.html", error=None, allow_signups=ALLOW_SIGNUPS,
+            verify_note="Sign in with that account, then open the confirmation link again.",
+            version=APP_VERSION,
+        )
+    confirmed, error = auth.confirm_email(token)
+    if error or not confirmed:
+        return render_template(
+            "login.html", error=error or "That confirmation link is not valid.",
+            allow_signups=ALLOW_SIGNUPS, verify_note=None, version=APP_VERSION,
+        ), 400
+    g.pop("user", None)
+    return redirect(url_for("feed"))
+
+
 @app.route("/api/save/<int:post_id>", methods=["POST"])
 @auth.login_required
 def api_save(post_id):
     with db.get_db() as conn:
+        post = conn.execute(
+            "SELECT id FROM posts WHERE id = ? AND user_id = ?",
+            (post_id, _uid())).fetchone()
+        if not post:
+            return jsonify({"ok": False, "error": "Not found"}), 404
         existing = conn.execute(
             "SELECT id FROM saved WHERE post_id = ? AND user_id = ?", (post_id, _uid())
         ).fetchone()
@@ -4498,6 +4678,19 @@ def api_export(fmt):
             "body": (p.get("body") or "").strip(),
         }
 
+    def csv_safe(value):
+        """Stop a cell being read as a formula when the file is opened.
+
+        A body that starts with =, +, -, @, a tab or a carriage return is a
+        spreadsheet formula. An apostrophe makes it text.
+        """
+        if value is None:
+            return ""
+        text = value if isinstance(value, str) else str(value)
+        if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + text
+        return text
+
     def download(generate, mimetype, name):
         return Response(
             stream_with_context(generate()), mimetype=mimetype,
@@ -4529,7 +4722,8 @@ def api_export(fmt):
             writer = csv.DictWriter(Echo(), fieldnames=list(FIELDS))
             yield writer.writerow(dict(zip(FIELDS, FIELDS)))
             for p in scored:
-                yield writer.writerow(row_of(p))
+                row = row_of(p)
+                yield writer.writerow({key: csv_safe(row[key]) for key in FIELDS})
         return download(generate, "text/csv", "outlier-export.csv")
 
     if fmt == "markdown":

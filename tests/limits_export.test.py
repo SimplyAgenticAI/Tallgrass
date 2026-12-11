@@ -142,6 +142,15 @@ def main():
     check("  with a header row", parsed[0]["author"] is not None or True, True)
     check("  and the same columns", "outlier_multiple" in parsed[0], True)
 
+    with db.get_db() as conn:
+        conn.execute(
+            "UPDATE posts SET body = ? WHERE user_id = ? AND id = "
+            "(SELECT MIN(id) FROM posts WHERE user_id = ?)",
+            ("=1+1", uid, uid))
+    formula = client.get("/api/export/csv").get_data(as_text=True)
+    check("a formula body is prefixed so a spreadsheet will not run it",
+          "'=1+1" in formula, True)
+
     r = client.get("/api/export/markdown")
     text = r.get_data(as_text=True)
     check("markdown is served", r.status_code, 200)

@@ -112,26 +112,202 @@ def main():
     auth._ATTEMPTS.clear()
 
     print()
-    print("the login throttle holds even against the right password")
-    for _ in range(auth.MAX_ATTEMPTS):
-        auth.verify_user("member@example.com", "wrong")
-    ok, error = auth.verify_user("member@example.com", GOOD_PASSWORD)
-    check("the correct password is refused once throttled", ok, None)
-    check("and it says so rather than 'incorrect'", "Too many" in error, True)
-    auth._ATTEMPTS.clear()
-    ok, error = auth.verify_user("member@example.com", GOOD_PASSWORD)
-    check("clearing the window lets them back in", ok is not None, True)
+    print("a wrong guess slows the next one, and does not lock the account")
+    # Frozen clock: scrypt is slow enough that a real wait would make the
+    # "still inside the delay" case depend on how busy the machine is.
+    clock = {"t": 1_700_000_000.0}
+    real_now = auth._now
+    auth._now = lambda: clock["t"]
+    try:
+        auth._ATTEMPTS.clear()
+        auth._IP_ATTEMPTS.clear()
+        for _ in range(auth.MAX_ATTEMPTS):
+            auth.verify_user("member@example.com", "wrong")
+        ok, error = auth.verify_user("member@example.com", GOOD_PASSWORD)
+        check("during the delay the right password waits too", ok, None)
+        check("and it says so rather than 'incorrect'", "Too many" in (error or ""), True)
+        count, last_at = auth._ATTEMPTS["member@example.com"]
+        wait = auth.backoff_seconds(count)
+        check("the wait is a few seconds, not the old fifteen minutes",
+              0 < wait <= auth.BACKOFF_CAP < auth.ATTEMPT_WINDOW, True)
+        for _ in range(5):
+            auth.verify_user("member@example.com", "wrong")
+        check("retries during the delay do not push the timer out",
+              auth._ATTEMPTS["member@example.com"][1], last_at)
+        check("nor do they pile on more failures",
+              auth._ATTEMPTS["member@example.com"][0], count)
+        # A different account is not caught in this delay.
+        other, other_error = auth.verify_user("owner@example.com", GOOD_PASSWORD)
+        check("another account signs in immediately", other is not None, True)
+        check("and is not told to wait", other_error, None)
+        clock["t"] += wait
+        ok, error = auth.verify_user("member@example.com", GOOD_PASSWORD)
+        check("once that short wait passes, the right password works",
+              ok is not None, True)
+        check("without waiting out the whole window",
+              clock["t"] - last_at < auth.ATTEMPT_WINDOW, True)
+    finally:
+        auth._now = real_now
+        auth._ATTEMPTS.clear()
+        auth._IP_ATTEMPTS.clear()
+
+    print()
+    print("the delay grows, and it stops growing")
+    clock = {"t": 1_800_000_000.0}
+    auth._now = lambda: clock["t"]
+    try:
+        auth._ATTEMPTS.clear()
+        previous = 0
+        for _ in range(6):
+            auth.verify_user("member@example.com", "wrong")
+            clock["t"] += auth.BACKOFF_CAP + 1
+            count = auth._ATTEMPTS["member@example.com"][0]
+            current = auth.backoff_seconds(count)
+            check("  after %d misses the wait is %ss and still capped" % (count, current),
+                  current <= auth.BACKOFF_CAP and current >= previous, True)
+            previous = current
+        check("it did actually grow", previous > 1, True)
+    finally:
+        auth._now = real_now
+        auth._ATTEMPTS.clear()
 
     print()
     print("a successful sign-in resets the counter")
-    for _ in range(auth.MAX_ATTEMPTS - 1):
-        auth.verify_user("member@example.com", "wrong")
-    auth.verify_user("member@example.com", GOOD_PASSWORD)
-    for _ in range(auth.MAX_ATTEMPTS - 1):
-        auth.verify_user("member@example.com", "wrong")
-    ok, _ = auth.verify_user("member@example.com", GOOD_PASSWORD)
-    check("so near-misses do not accumulate across sessions", ok is not None, True)
-    auth._ATTEMPTS.clear()
+    clock = {"t": 1_900_000_000.0}
+    auth._now = lambda: clock["t"]
+    try:
+        for _ in range(auth.MAX_ATTEMPTS - 1):
+            auth.verify_user("member@example.com", "wrong")
+            clock["t"] += auth.BACKOFF_CAP + 1
+        auth.verify_user("member@example.com", GOOD_PASSWORD)
+        for _ in range(auth.MAX_ATTEMPTS - 1):
+            auth.verify_user("member@example.com", "wrong")
+            clock["t"] += auth.BACKOFF_CAP + 1
+        ok, _ = auth.verify_user("member@example.com", GOOD_PASSWORD)
+        check("so near-misses do not accumulate across sessions", ok is not None, True)
+    finally:
+        auth._now = real_now
+        auth._ATTEMPTS.clear()
+        auth._IP_ATTEMPTS.clear()
+
+    print()
+    print("one network can be stopped without stopping the account")
+    clock = {"t": 2_000_000_000.0}
+    auth._now = lambda: clock["t"]
+    try:
+        auth._IP_ATTEMPTS.clear()
+        auth._ATTEMPTS.clear()
+        for i in range(auth.MAX_IP_ATTEMPTS):
+            auth.verify_user("nobody%d@example.com" % i, "wrong-password",
+                             ip="203.0.113.8")
+        ok, error = auth.verify_user("member@example.com", GOOD_PASSWORD,
+                                     ip="203.0.113.8")
+        check("that address is stopped, even with the right password", ok, None)
+        check("and the message is the same shape as a delay",
+              "Too many" in (error or ""), True)
+        ok, error = auth.verify_user("member@example.com", GOOD_PASSWORD,
+                                     ip="198.51.100.4")
+        check("a different address still signs in", ok is not None, True)
+        # The banned address does not expire just because someone else got in.
+        ok, _ = auth.verify_user("owner@example.com", GOOD_PASSWORD,
+                                 ip="203.0.113.8")
+        check("the first address is still stopped", ok, None)
+        clock["t"] += auth.ATTEMPT_WINDOW + 1
+        ok, _ = auth.verify_user("member@example.com", GOOD_PASSWORD,
+                                 ip="203.0.113.8")
+        check("the address limit expires with the window", ok is not None, True)
+    finally:
+        auth._now = real_now
+        auth._ATTEMPTS.clear()
+        auth._IP_ATTEMPTS.clear()
+
+    print()
+    print("the address we limit is the visitor, not a spoofed or shared hop")
+    def seen_ip(headers):
+        # The socket peer is set explicitly. A bare test context does not
+        # promise 127.0.0.1, and the assertion is about which header wins.
+        with appmod.app.test_request_context(
+                "/", headers=headers,
+                environ_overrides={"REMOTE_ADDR": "127.0.0.1"}):
+            return appmod.client_ip()
+
+    os.environ.pop("RENDER", None)
+    spoofed = {
+        "X-Forwarded-For": "203.0.113.9, 198.51.100.8",
+        "CF-Connecting-IP": "203.0.113.9",
+        "CF-Ray": "abc123-SJC",
+    }
+    check("off Render, forwarding headers are ignored",
+          seen_ip(spoofed), "127.0.0.1")
+
+    os.environ["RENDER"] = "true"
+    try:
+        check("through Cloudflare, CF-Connecting-IP is the visitor",
+              seen_ip({
+                  "CF-Ray": "abc123-SJC",
+                  "CF-Connecting-IP": "203.0.113.50",
+                  # Left is a client-supplied spoof. Right is a shared proxy.
+                  "X-Forwarded-For": "1.1.1.1, 198.51.100.8",
+              }),
+              "203.0.113.50")
+        check("without Cloudflare, Render's first forwarded address is used",
+              seen_ip({"X-Forwarded-For": "203.0.113.50, 172.70.0.1"}),
+              "203.0.113.50")
+        check("and the last hop is not",
+              seen_ip({"X-Forwarded-For": "203.0.113.50, 172.70.0.1"})
+              == "172.70.0.1",
+              False)
+        check("a connecting-ip header with no CF-Ray is not trusted",
+              seen_ip({
+                  "CF-Connecting-IP": "203.0.113.9",
+                  "X-Forwarded-For": "198.51.100.20, 172.70.0.1",
+              }),
+              "198.51.100.20")
+        check("a garbage chain falls back to the socket",
+              seen_ip({"X-Forwarded-For": "not-an-ip, also-bad"}),
+              "127.0.0.1")
+
+        # Through the login form, so the limit is keyed on the address
+        # client_ip() returns and not on a header the route forgot to read.
+        auth._IP_ATTEMPTS.clear()
+        auth._ATTEMPTS.clear()
+        client = appmod.app.test_client()
+        form = client.get("/login").get_data(as_text=True)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', form).group(1)
+        banned = {
+            "CF-Ray": "ray1-SJC",
+            "CF-Connecting-IP": "203.0.113.77",
+            "X-Forwarded-For": "1.2.3.4, 198.51.100.8",
+        }
+        for i in range(auth.MAX_IP_ATTEMPTS):
+            client.post("/login", data={
+                "email": "nope%d@example.com" % i,
+                "password": "wrong-password-xx",
+                "csrf_token": token,
+            }, headers=banned)
+        blocked = client.post("/login", data={
+            "email": "member@example.com",
+            "password": GOOD_PASSWORD,
+            "csrf_token": token,
+        }, headers=banned)
+        check("the login form stops that visitor", blocked.status_code, 400)
+        check("and says so", b"Too many" in blocked.data, True)
+        allowed = client.post("/login", data={
+            "email": "member@example.com",
+            "password": GOOD_PASSWORD,
+            "csrf_token": token,
+        }, headers={
+            "CF-Ray": "ray2-SJC",
+            "CF-Connecting-IP": "203.0.113.88",
+            # Same spoofed left hop and same shared proxy as the banned visitor.
+            "X-Forwarded-For": "1.2.3.4, 198.51.100.8",
+        })
+        check("a different visitor with the same chain is not stopped",
+              allowed.status_code, 302)
+    finally:
+        os.environ.pop("RENDER", None)
+        auth._ATTEMPTS.clear()
+        auth._IP_ATTEMPTS.clear()
 
     print()
     print("signups are throttled per address, counted on success")
@@ -144,18 +320,119 @@ def main():
     auth._SIGNUPS.clear()
 
     print()
-    print("ADMIN_EMAILS promotes an account that already exists")
+    print("ADMIN_EMAILS does not grant admin until the mailbox is confirmed")
     check("member is not admin yet",
           bool(auth.verify_user("member@example.com", GOOD_PASSWORD)[0]["is_admin"]),
           False)
-    os.environ["ADMIN_EMAILS"] = "member@example.com, someone@else.com"
-    promoted, _ = auth.verify_user("member@example.com", GOOD_PASSWORD)
-    check("signing in applies it", bool(promoted["is_admin"]), True)
+    os.environ["ADMIN_EMAILS"] = "listed@example.com, someone@else.com"
+    created, create_error = auth.create_user(
+        "listed@example.com", GOOD_PASSWORD, "listedname")
+    check("signing up as a listed address works", create_error, None)
+    check("but the new account is not admin", bool(created["is_admin"]), False)
+    listed, _ = auth.verify_user("listed@example.com", GOOD_PASSWORD)
+    check("and signing in does not promote it either", bool(listed["is_admin"]), False)
+    unsigned = appmod.app.test_client()
+    token = auth.email_confirm_token(listed)
+    waiting = unsigned.get("/verify-email/" + token)
+    check("opening the link signed out does not confirm it",
+          b"Sign in with that account" in waiting.data, True)
+    check("the account is still not admin",
+          bool(auth.verify_user("listed@example.com", GOOD_PASSWORD)[0]["is_admin"]),
+          False)
+    holder = appmod.app.test_client()
+    with holder.session_transaction() as sess:
+        sess["user_id"] = listed["id"]
+        sess["session_version"] = listed.get("session_version") or 0
+    opened = holder.get("/verify-email/" + token)
+    check("opening it while signed in is accepted", opened.status_code, 302)
+    promoted, _ = auth.verify_user("listed@example.com", GOOD_PASSWORD)
+    check("signing in after that promotes the account", bool(promoted["is_admin"]), True)
     with db.get_db() as conn:
         stored = conn.execute("SELECT is_admin FROM users WHERE email = ?",
-                              ("member@example.com",)).fetchone()["is_admin"]
+                              ("listed@example.com",)).fetchone()["is_admin"]
     check("and it is persisted, not just returned", bool(stored), True)
     os.environ.pop("ADMIN_EMAILS", None)
+
+    print()
+    print("a password change signs out the other sessions")
+    first = appmod.app.test_client()
+    other_browser = appmod.app.test_client()
+    with first.session_transaction() as sess:
+        sess["user_id"] = user["id"]
+        sess["session_version"] = 0
+        sess["csrf_token"] = "pw-token"
+    with other_browser.session_transaction() as sess:
+        sess["user_id"] = user["id"]
+        sess["session_version"] = 0
+    changed = first.post("/api/account/password",
+                         json={"current": GOOD_PASSWORD,
+                               "new": "another-long-passphrase"},
+                         headers={"X-CSRF-Token": "pw-token"})
+    check("the change is accepted", changed.status_code, 200)
+    check("this browser stays signed in", first.get("/settings").status_code, 200)
+    check("the other browser does not", other_browser.get("/settings").status_code, 302)
+    # Put the original password back so the rest of the file still knows it.
+    auth._ATTEMPTS.clear()
+    auth.set_password(user["id"], GOOD_PASSWORD)
+
+    print()
+    print("login will not bounce to another site")
+
+    def login_next(target):
+        client = appmod.app.test_client()
+        form = client.get("/login").get_data(as_text=True)
+        tok = re.search(r'name="csrf_token" value="([^"]+)"', form).group(1)
+        return client.post("/login", data={
+            "email": "member@example.com",
+            "password": GOOD_PASSWORD,
+            "csrf_token": tok,
+        }, query_string={"next": target})
+
+    bounced = login_next("/\\evil.com")
+    check("a backslash host is not followed",
+          "evil.com" in bounced.headers.get("Location", ""), False)
+    check("it stays on this site",
+          bounced.headers.get("Location", "").startswith("/"), True)
+    encoded = login_next("/%2f%2fevil.com")
+    check("an encoded protocol-relative path is not followed",
+          "evil.com" in encoded.headers.get("Location", ""), False)
+    plain = login_next("//evil.com")
+    check("a protocol-relative path is not followed",
+          "evil.com" in plain.headers.get("Location", ""), False)
+    home = login_next("/settings")
+    check("a normal path is followed",
+          home.headers.get("Location", "").endswith("/settings"), True)
+
+    print()
+    print("saving a post requires that it be yours")
+    with db.get_db() as conn:
+        conn.execute(
+            "INSERT INTO posts (user_id, fb_post_id, body) VALUES (?, ?, ?)",
+            (user["id"], "owner-post-1", "hello"))
+        post_id = conn.execute(
+            "SELECT id FROM posts WHERE fb_post_id = ?",
+            ("owner-post-1",)).fetchone()["id"]
+        owner_version = conn.execute(
+            "SELECT session_version FROM users WHERE id = ?",
+            (user["id"],)).fetchone()["session_version"]
+    member_id = auth.verify_user("member@example.com", GOOD_PASSWORD)[0]["id"]
+    stranger = appmod.app.test_client()
+    with stranger.session_transaction() as sess:
+        sess["user_id"] = member_id
+        sess["session_version"] = 0
+        sess["csrf_token"] = "save-token"
+    stolen = stranger.post("/api/save/%d" % post_id,
+                           headers={"X-CSRF-Token": "save-token"})
+    check("someone else's post is not saved", stolen.status_code, 404)
+    owner_client = appmod.app.test_client()
+    with owner_client.session_transaction() as sess:
+        sess["user_id"] = user["id"]
+        sess["session_version"] = owner_version or 0
+        sess["csrf_token"] = "save-token"
+    kept = owner_client.post("/api/save/%d" % post_id,
+                             headers={"X-CSRF-Token": "save-token"})
+    check("the owner can save it", kept.status_code, 200)
+    check("and it is marked saved", kept.get_json()["saved"], True)
 
     print()
     print("changing a password replaces the hash and enforces the minimum")
@@ -194,8 +471,13 @@ def main():
     # login_required answers 401 and the CSRF check never runs — which is a
     # perfectly good answer, but not the one under test here.
     client = appmod.app.test_client()
+    with db.get_db() as conn:
+        owner_version = conn.execute(
+            "SELECT session_version FROM users WHERE id = ?",
+            (user["id"],)).fetchone()["session_version"]
     with client.session_transaction() as sess:
         sess["user_id"] = user["id"]
+        sess["session_version"] = owner_version or 0
         sess["csrf_token"] = "known-token"
     posted = client.post("/api/username", json={"username": "hollowmere"},
                          headers={"X-CSRF-Token": "known-token"})
