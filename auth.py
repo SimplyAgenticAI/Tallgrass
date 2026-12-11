@@ -34,9 +34,45 @@ MIN_PASSWORD_LENGTH = 10
 # Brute-force throttle. In-memory is sufficient because the app runs a single
 # worker by design (SQLite allows one writer), and a restart clearing the
 # counters is an acceptable trade for not adding a datastore dependency.
-_ATTEMPTS = {}
+#
+# Two limits, because one counter cannot do both jobs.
+#
+#   per account    growing delays. A hard lock here is a gift to anyone who
+#                  knows an email: eight wrong passwords and the real owner
+#                  is shut out for the rest of the window. The delay starts
+#                  at a second, doubles, and stops at BACKOFF_CAP. Waiting
+#                  it out always reaches a real check, so the right password
+#                  is never more than that cap away.
+#   per address    a hard cap. Stuffing tries one password against many
+#                  accounts, which a per-account delay barely notices. That
+#                  traffic comes from one network, so the network is what
+#                  runs out of attempts.
+#
+# Neither path sleeps. This process is the only writer and it has a handful
+# of threads; holding one of them for every guess would stall the app.
+_ATTEMPTS = {}          # email -> (count, last_failure_at)
+_IP_ATTEMPTS = {}       # address -> (count, window_start)
 MAX_ATTEMPTS = 8
 ATTEMPT_WINDOW = 900        # 15 minutes
+BACKOFF_CAP = 30            # seconds; the longest a stranger can push a login
+MAX_IP_ATTEMPTS = 20
+
+
+def _now():
+    return time.time()
+
+
+def backoff_seconds(failures):
+    """How long the next guess must wait after this many misses.
+
+    The first miss is free: that is a typo. From the second it doubles, and
+    it never climbs into the fifteen-minute window. A retry that arrives
+    early does not extend the wait. Only a guess that was actually checked
+    does, so hammering the form cannot hold the door shut.
+    """
+    if failures <= 1:
+        return 0
+    return min(BACKOFF_CAP, 2 ** (failures - 2))
 
 # Signups from one address, over the same window. Login was throttled and
 # registration was not, so the one endpoint that CREATES rows was the one
@@ -230,30 +266,89 @@ def record_signup(ip):
     _SIGNUPS[ip] = (count + 1, first_at)
 
 
-def _throttled(email):
+def _attempt_record(email):
     record = _ATTEMPTS.get(email)
     if not record:
-        return False
-    count, first_at = record
-    if time.time() - first_at > ATTEMPT_WINDOW:
+        return None
+    count, last_at = record
+    if _now() - last_at > ATTEMPT_WINDOW:
         _ATTEMPTS.pop(email, None)
+        return None
+    return count, last_at
+
+
+def _throttled(email):
+    """True while a failed guess is still inside its backoff.
+
+    Not a lockout. Once the delay passes, the next try is checked, including
+    the right password.
+    """
+    record = _attempt_record(email)
+    if not record:
         return False
-    return count >= MAX_ATTEMPTS
+    count, last_at = record
+    return _now() - last_at < backoff_seconds(count)
 
 
 def _record_failure(email):
-    count, first_at = _ATTEMPTS.get(email, (0, time.time()))
-    if time.time() - first_at > ATTEMPT_WINDOW:
-        count, first_at = 0, time.time()
-    _ATTEMPTS[email] = (count + 1, first_at)
+    record = _attempt_record(email)
+    if record:
+        count, _last_at = record
+    else:
+        count = 0
+    _ATTEMPTS[email] = (count + 1, _now())
 
 
-def verify_user(email, password):
-    """Returns (user_dict, error_message)."""
+def _ip_record(ip):
+    record = _IP_ATTEMPTS.get(ip)
+    if not record:
+        return None
+    count, start = record
+    if _now() - start > ATTEMPT_WINDOW:
+        _IP_ATTEMPTS.pop(ip, None)
+        return None
+    return count, start
+
+
+def _ip_limited(ip):
+    if not ip:
+        return False
+    record = _ip_record(ip)
+    if not record:
+        return False
+    count, _start = record
+    return count >= MAX_IP_ATTEMPTS
+
+
+def _record_ip_failure(ip):
+    if not ip:
+        return
+    record = _ip_record(ip)
+    if record:
+        count, start = record
+    else:
+        count, start = 0, _now()
+    _IP_ATTEMPTS[ip] = (count + 1, start)
+
+
+def verify_user(email, password, ip=None):
+    """Returns (user_dict, error_message).
+
+    `ip` is the caller as the request saw them. Callers that are not a login
+    from the network, and tests that are not about it, omit it. Then only
+    the per-account delay applies.
+    """
     email = (email or "").strip().lower()
 
-    if _throttled(email):
+    if _ip_limited(ip):
         return None, "Too many attempts. Try again in a few minutes."
+
+    if _throttled(email):
+        # The hash is the expensive part. A retry that arrives during the
+        # delay does not get one, and it does not move the timer: a script
+        # that never waits must not be able to hold the account shut.
+        _record_ip_failure(ip)
+        return None, "Too many attempts. Try again in a few seconds."
 
     with db.get_db() as conn:
         row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
@@ -262,9 +357,12 @@ def verify_user(email, password):
     # cannot be used to enumerate which emails have accounts.
     if not row or not check_password_hash(row["password_hash"], password or ""):
         _record_failure(email)
+        _record_ip_failure(ip)
         return None, "Email or password is incorrect."
 
     _ATTEMPTS.pop(email, None)
+    if ip:
+        _IP_ATTEMPTS.pop(ip, None)
     user = dict(row)
 
     # Promote on sign-in too, so adding an address to ADMIN_EMAILS takes
