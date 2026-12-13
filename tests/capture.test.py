@@ -307,12 +307,29 @@ def main():
             blocked = True
         check("refuses %s" % bad[:38], blocked, True)
 
+    # The allow path is "a public address is fine". Resolving the real CDN
+    # needs live DNS, which a laptop off the network and a locked-down CI
+    # both lack, so the lookup is stubbed with a public address. The checker
+    # still has to accept that answer. The refusals above are unchanged.
+    import socket as socketmod_cdn
+    looked_up = []
+
+    def public_cdn(host, port, *args, **kwargs):
+        looked_up.append(host)
+        return [(socketmod_cdn.AF_INET, socketmod_cdn.SOCK_STREAM, 0, "",
+                 ("157.240.13.35", port or 0))]
+
+    real_lookup = socketmod_cdn.getaddrinfo
+    socketmod_cdn.getaddrinfo = public_cdn
     ok = True
     try:
         remix._check_public_url("https://scontent.xx.fbcdn.net/v/t1.jpg")
     except Exception:
         ok = False
+    finally:
+        socketmod_cdn.getaddrinfo = real_lookup
     check("but still reads a real CDN link", ok, True)
+    check("  and it resolved that host", looked_up, ["scontent.xx.fbcdn.net"])
 
     print()
     print("the fetch connects to the address it already checked")
