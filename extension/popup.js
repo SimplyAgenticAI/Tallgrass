@@ -9,6 +9,7 @@ const el = (id) => document.getElementById(id);
 const capturedEl = el("captured");
 const totalEl = el("total");
 const startBtn = el("start-btn");
+const scrollBtn = el("scroll-btn");
 const scanBtn = el("scan-btn");
 const toggleEl = el("toggle");
 const dotEl = el("dot");
@@ -19,6 +20,7 @@ const msgEl = el("msg");
 const openLink = el("open-dashboard");
 
 let scrolling = false;
+let scrollCapturing = false;
 let activeTabId = null;
 let onFacebook = false;
 
@@ -78,6 +80,7 @@ async function refreshFromPage() {
   if (!response || !response.ok) {
     onFacebook = false;
     startBtn.disabled = true;
+    scrollBtn.disabled = true;
     scanBtn.disabled = true;
     capturedEl.textContent = "—";
     say("Open a Facebook group, then press Start.", "warn");
@@ -86,14 +89,22 @@ async function refreshFromPage() {
 
   onFacebook = true;
   startBtn.disabled = false;
+  scrollBtn.disabled = false;
   scanBtn.disabled = false;
   scrolling = response.scrolling;
-  capturedEl.textContent = response.stats.sent || 0;
+  scrollCapturing = !!response.scrollCapturing;
+  capturedEl.textContent = scrollCapturing
+    ? (response.captured || 0)
+    : (response.stats.sent || 0);
 
-  startBtn.textContent = scrolling ? "Stop auto-scroll" : "Start auto-scroll";
+  startBtn.textContent = scrolling ? "Stop scanning" : "Scan and walk away";
   startBtn.className = scrolling ? "btn stop" : "btn";
+  scrollBtn.textContent = scrollCapturing ? "Stop scroll capture" : "Scroll to capture";
+  scrollBtn.className = scrollCapturing ? "btn stop" : "btn";
 
   if (response.stats.lastError) say(response.stats.lastError, "warn");
+  else if (response.gapWarning) say(response.gapWarning, "warn");
+  else if (scrollCapturing) say("Scroll the page. Each post that appears is captured.", "ok");
   else if (response.stats.articles > 0 && response.stats.candidates === 0) {
     say("Posts detected but none readable — selectors may need updating.", "warn");
   } else if (scrolling) say("Scrolling and capturing…", "ok");
@@ -179,14 +190,39 @@ startBtn.addEventListener("click", async () => {
     return;
   }
   scrolling = !scrolling;
-  startBtn.textContent = scrolling ? "Stop auto-scroll" : "Start auto-scroll";
+  if (scrolling) scrollCapturing = false;
+  startBtn.textContent = scrolling ? "Stop scanning" : "Scan and walk away";
   startBtn.className = scrolling ? "btn stop" : "btn";
+  if (scrolling) {
+    scrollBtn.textContent = "Scroll to capture";
+    scrollBtn.className = "btn";
+  }
   // Worth saying once, here, where somebody is deciding whether they have to
   // sit and watch it. It used to stop when the tab went to the background,
   // so "you can leave" is new information and not reassurance for its own
   // sake — leave the tab OPEN is the part that still matters.
   say(scrolling
     ? "Scrolling and capturing… you can switch tabs, just leave this one open."
+    : "Stopped.", "ok");
+});
+
+scrollBtn.addEventListener("click", async () => {
+  const response = await askContentScript(
+    scrollCapturing ? "OUTLIER_SCROLL_STOP" : "OUTLIER_SCROLL_START");
+  if (!response) {
+    say("Couldn't reach the page. Reload the Facebook tab.", "err");
+    return;
+  }
+  scrollCapturing = !scrollCapturing;
+  if (scrollCapturing) scrolling = false;
+  scrollBtn.textContent = scrollCapturing ? "Stop scroll capture" : "Scroll to capture";
+  scrollBtn.className = scrollCapturing ? "btn stop" : "btn";
+  if (scrollCapturing) {
+    startBtn.textContent = "Scan and walk away";
+    startBtn.className = "btn";
+  }
+  say(scrollCapturing
+    ? "Scroll the page. Each post that appears is captured."
     : "Stopped.", "ok");
 });
 

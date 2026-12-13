@@ -202,6 +202,7 @@ function buildPage(specs) {
 
 function runScan(page, urlPath, opts) {
   var stored = { enabled: true, endpoint: "https://dash.test", apiKey: "olk_x" };
+  if (opts && opts.pending) stored.tallgrassScrollPending = opts.pending;
   if (opts && opts.maxPosts) { stored.maxPosts = opts.maxPosts; }
   // A ceiling an older build saved. It must NOT be adopted — it is derived
   // from the target now, and the stale copy is the too-tight figure that made
@@ -247,7 +248,12 @@ function runScan(page, urlPath, opts) {
     storage: {
       local: {
         get: function (keys, cb) { cb(stored); },
-        set: function (o, cb) { Object.assign(stored, o); if (cb) { cb(); } }
+        set: function (o, cb) { Object.assign(stored, o); if (cb) { cb(); } },
+        remove: function (keys, cb) {
+          var list = Array.isArray(keys) ? keys : [keys];
+          list.forEach(function (k) { delete stored[k]; });
+          if (cb) cb();
+        }
       },
       onChanged: { addListener: function () {} }
     },

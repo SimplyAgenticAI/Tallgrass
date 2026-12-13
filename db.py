@@ -172,7 +172,10 @@ CREATE TABLE IF NOT EXISTS posts (
     parent_fb_id  TEXT,                   -- for comments: the post they sit under
     image_url     TEXT,                   -- primary visual, for the card thumbnail
     image_count   INTEGER DEFAULT 0,
-    has_video     INTEGER DEFAULT 0
+    has_video     INTEGER DEFAULT 0,
+    -- How the post was read. 'scan' is auto-scroll or a visible-post pass.
+    -- 'scroll' is the user moving the page themselves. Scoring ignores it.
+    capture_mode  TEXT DEFAULT 'scan'
 );
 
 CREATE TABLE IF NOT EXISTS saved (
@@ -458,6 +461,9 @@ _POST_COLUMNS = (
         # a sibling. Cached because it costs a call and the picture never
         # changes.
         ("image_style", "TEXT"),
+        # scan or scroll. Missing on rows captured before the column existed,
+        # which are scans. Scoring does not read it.
+        ("capture_mode", "TEXT DEFAULT 'scan'"),
 )
 
 
@@ -934,6 +940,17 @@ def clean_text(value, limit=None):
         return value.encode("utf-8", "ignore").decode("utf-8")
 
 
+def normalize_capture_mode(post):
+    """'scan' or 'scroll'. Anything else, including a missing field, is scan.
+
+    Older extensions do not send the field. Those captures are scans.
+    """
+    mode = str((post or {}).get("capture_mode") or "").strip().lower()
+    if mode in ("scan", "scroll"):
+        return mode
+    return "scan"
+
+
 def upsert_post(conn, source_id, author_id, post, user_id=None):
     """Insert a post, or update its engagement counts if we've seen it before.
 
@@ -980,6 +997,7 @@ def upsert_post(conn, source_id, author_id, post, user_id=None):
                 body_from_image = CASE
                     WHEN NULLIF(?, '') IS NOT NULL AND ? = 0 THEN 0
                     ELSE body_from_image END,
+                capture_mode = ?,
                 updated_at = CURRENT_TIMESTAMP
             WHERE user_id IS ? AND fb_post_id = ?
             """,
@@ -996,6 +1014,7 @@ def upsert_post(conn, source_id, author_id, post, user_id=None):
                 1 if post.get("engagement_read") else 0,
                 post.get("body", ""),
                 1 if post.get("body_from_image") else 0,
+                normalize_capture_mode(post),
                 user_id,
                 post["fb_post_id"],
             ),
@@ -1008,8 +1027,8 @@ def upsert_post(conn, source_id, author_id, post, user_id=None):
             user_id, fb_post_id, source_id, author_id, body, permalink, post_type,
             posted_at, likes, comments, shares, video_plays, is_demo,
             item_type, parent_fb_id, image_url, image_count, has_video,
-            body_from_image, engagement_read, image_text, image_desc
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            body_from_image, engagement_read, image_text, image_desc, capture_mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             user_id,
@@ -1035,6 +1054,7 @@ def upsert_post(conn, source_id, author_id, post, user_id=None):
                  else (1 if post.get("engagement_read") else 0),
             post.get("image_text") or "",
             post.get("image_desc") or "",
+            normalize_capture_mode(post),
         ),
     )
     return True

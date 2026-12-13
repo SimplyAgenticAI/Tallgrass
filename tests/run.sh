@@ -43,6 +43,10 @@ console.log("content.js clean");
 
 echo "--- scan captures posts ---"
 node tests/scan.test.js
+echo "--- scroll to capture ---"
+node tests/scroll.test.js
+echo "--- fast scroll harness ---"
+node tests/scroll_harness.js
 echo "--- auto-scroll keeps going ---"
 node tests/autoscroll.test.js
 echo "--- extraction ---"
