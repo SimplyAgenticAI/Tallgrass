@@ -18,7 +18,23 @@ var crypto = require("crypto");
 var ROOT = path.join(__dirname, "..");
 var HTML = fs.readFileSync(path.join(__dirname, "scroll_feed.html"));
 var CONTENT = fs.readFileSync(path.join(ROOT, "extension", "content.js"));
-var CHROME = process.env.CHROME || "/usr/bin/google-chrome";
+function findChrome() {
+  var listed = [];
+  if (process.env.CHROME) listed.push(process.env.CHROME);
+  listed.push(
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/chromium",
+    "/opt/google/chrome/chrome"
+  );
+  for (var i = 0; i < listed.length; i++) {
+    try {
+      if (listed[i] && fs.existsSync(listed[i])) return listed[i];
+    } catch (err) { /* try the next path */ }
+  }
+  return null;
+}
 
 function sleep(ms) {
   return new Promise(function (r) { setTimeout(r, ms); });
@@ -184,18 +200,80 @@ function cdp(ws) {
   };
 }
 
-async function waitForTarget(debugBase) {
-  for (var i = 0; i < 50; i++) {
-    try {
-      var list = await fetch(debugBase + "/json/list").then(function (r) { return r.json(); });
-      var page = (list || []).filter(function (t) {
-        return t.type === "page" && t.webSocketDebuggerUrl;
-      })[0];
-      if (page) return page;
-    } catch (err) { /* chrome is still booting */ }
-    await sleep(100);
+function debugBases(port, userDir) {
+  var bases = ["http://127.0.0.1:" + port];
+  try {
+    var active = fs.readFileSync(path.join(userDir, "DevToolsActivePort"), "utf8");
+    var heard = parseInt(String(active).split("\n")[0], 10);
+    if (heard && heard !== port) bases.unshift("http://127.0.0.1:" + heard);
+  } catch (err) { /* file appears once Chrome has bound the port */ }
+  return bases;
+}
+
+async function waitForTarget(port, userDir, chrome) {
+  var deadline = Date.now() + 20000;
+  var lastErr = "debug port not open";
+  while (Date.now() < deadline) {
+    var bases = debugBases(port, userDir);
+    for (var i = 0; i < bases.length; i++) {
+      try {
+        var list = await fetch(bases[i] + "/json/list").then(function (r) { return r.json(); });
+        var page = (list || []).filter(function (t) {
+          return t.type === "page" && t.webSocketDebuggerUrl;
+        })[0];
+        if (page) return page;
+        lastErr = "debug port up, no page yet";
+      } catch (err) {
+        lastErr = (err && err.message) ? err.message : String(err);
+      }
+    }
+    await sleep(200);
   }
-  throw new Error("headless Chrome did not open a page");
+  var gone = chrome.exited ? chrome.exited() : null;
+  var detail = chrome.stderrText ? chrome.stderrText() : "";
+  throw new Error("headless Chrome did not open a page"
+    + (gone ? " (exited " + JSON.stringify(gone) + ")" : "")
+    + "\nlast: " + lastErr
+    + (detail ? "\n" + detail.slice(-1500) : ""));
+}
+
+function launchChrome(bin, port, userDir) {
+  var errChunks = [];
+  var proc = child.spawn(bin, [
+    "--headless=new",
+    "--ozone-platform=headless",
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--remote-debugging-address=127.0.0.1",
+    "--remote-debugging-port=" + port,
+    "--remote-allow-origins=*",
+    "--user-data-dir=" + userDir,
+    "about:blank"
+  ], {
+    env: Object.assign({}, process.env, { HOME: userDir }),
+    stdio: ["ignore", "ignore", "pipe"]
+  });
+  var exited = null;
+  proc.on("exit", function (code, signal) { exited = { code: code, signal: signal }; });
+  proc.on("error", function (err) { exited = { error: String(err && err.message || err) }; });
+  if (proc.stderr) {
+    proc.stderr.on("data", function (buf) {
+      errChunks.push(buf);
+      var total = 0;
+      for (var i = 0; i < errChunks.length; i++) total += errChunks[i].length;
+      while (total > 8000 && errChunks.length) total -= errChunks.shift().length;
+    });
+  }
+  proc.exited = function () { return exited; };
+  proc.stderrText = function () { return Buffer.concat(errChunks).toString("utf8"); };
+  return proc;
 }
 
 async function runOnce(client, pageUrl, spec) {
@@ -232,20 +310,14 @@ async function main() {
   var debugPort = 9334;
   var userDir = fs.mkdtempSync("/tmp/tallgrass-scroll-");
   var pageUrl = "http://127.0.0.1:" + served.port + "/groups/growth";
-  var chrome = child.spawn(CHROME, [
-    "--headless=new",
-    "--no-sandbox",
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    "--remote-debugging-port=" + debugPort,
-    "--user-data-dir=" + userDir,
-    pageUrl
-  ], { stdio: "ignore" });
+  var bin = findChrome();
+  if (!bin) throw new Error("no Chrome or Chromium binary on PATH");
+  var chrome = launchChrome(bin, debugPort, userDir);
 
   var rows = [];
   var failed = false;
   try {
-    var target = await waitForTarget("http://127.0.0.1:" + debugPort);
+    var target = await waitForTarget(debugPort, userDir, chrome);
     var ws = await openWebSocket(target.webSocketDebuggerUrl);
     var client = cdp(ws);
     await client.send("Page.enable");
