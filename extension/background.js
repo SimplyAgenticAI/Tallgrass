@@ -131,6 +131,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;  // keep the channel open for the async reply
   }
 
+  // A tab that closed still has its scroll-capture queue in storage.
+  // Uploading it here is what makes that queue survive the tab.
+  if (message.type === "OUTLIER_FLUSH_PENDING") {
+    flushPendingCaptures(true).then(sendResponse);
+    return true;
+  }
+
   /* Eight handlers were here, relaying to /api/comments, /api/comments/draft,
    * /api/messages/threads, /api/messages/draft, /api/messages/sort,
    * /api/messages/signal, /api/today and /api/today/done.
@@ -679,11 +686,74 @@ async function checkForUpdate() {
   console.log(`[Tallgrass] update available ${running} → ${latest}`);
 }
 
+const PENDING_CAPTURE_KEY = "tallgrassScrollPending";
+
+/* Upload scroll-capture posts that were saved in extension storage.
+ *
+ * The content script owns the queue while its tab is open and writes it
+ * through on a short delay. This runs when that tab is gone: on startup,
+ * once a minute, and when the page says it is leaving. A batch the server
+ * has already stored is an update, not a second row. A hard refusal is
+ * dropped so a full account does not retry the same posts forever.
+ */
+async function flushPendingCaptures(force) {
+  let stored;
+  try {
+    stored = await chrome.storage.local.get([PENDING_CAPTURE_KEY]);
+  } catch (error) {
+    return { ok: false };
+  }
+  const snap = stored && stored[PENDING_CAPTURE_KEY];
+  if (!snap || !Array.isArray(snap.posts) || !snap.posts.length) return { ok: true, empty: true };
+  if (!force && Date.now() - (snap.savedAt || 0) < 4000) return { ok: true, deferred: true };
+
+  const first = snap.posts[0];
+  const source = (first && first.source) || snap.source;
+  if (!source || !source.fb_id) return { ok: false };
+  const batchItems = [];
+  for (const item of snap.posts) {
+    const itemSource = (item && item.source) || snap.source;
+    const same = itemSource && itemSource.fb_id === source.fb_id;
+    if (same && batchItems.length < 25) batchItems.push(item);
+  }
+  const posts = batchItems.map((item) => item.post || item).filter((post) => post && post.fb_post_id);
+  if (!posts.length) return { ok: false };
+  const result = await handleCapture({ source: source, posts: posts });
+  const sent = new Set(posts.map((post) => post.fb_post_id));
+  let current;
+  try {
+    current = await chrome.storage.local.get([PENDING_CAPTURE_KEY]);
+  } catch (error) {
+    return result;
+  }
+  const fresh = current && current[PENDING_CAPTURE_KEY];
+  if (!fresh || !Array.isArray(fresh.posts)) return result || { ok: false };
+  // A hard no stays a no. Drop the refused posts instead of sending them
+  // again on the next alarm. Anything saved while this request was in
+  // flight stays in the queue.
+  const drop = result && result.ok || (result && result.retryable === false);
+  if (!drop) return result || { ok: false };
+  fresh.posts = fresh.posts.filter((item) => {
+    const post = item.post || item;
+    return !(post && sent.has(post.fb_post_id));
+  });
+  fresh.savedAt = Date.now();
+  if (fresh.posts.length) await chrome.storage.local.set({ [PENDING_CAPTURE_KEY]: fresh });
+  else await chrome.storage.local.remove(PENDING_CAPTURE_KEY);
+  if (result && result.ok && fresh.posts.length) return flushPendingCaptures(!!force);
+  return result || { ok: true };
+}
+
 chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === UPDATE_ALARM) checkForUpdate();
+  if (alarm.name === UPDATE_ALARM) {
+    checkForUpdate();
+    flushPendingCaptures(false);
+  }
 });
 
 // Also check on startup, so a reload adopts changes immediately rather than
-// waiting out the alarm period.
+// waiting out the alarm period. The pending flush covers a tab that closed
+// before its last batch landed.
 checkForUpdate();
+flushPendingCaptures(false);

@@ -443,6 +443,39 @@ def main():
                                   (source_id,)).fetchone()["kind"]
             check("  %r is stored as %r" % (given, want), stored, want)
 
+    # ----------------------------------------------- scan and scroll, one table
+    #
+    # Scroll capture posts to the same endpoint and the same posts table.
+    # capture_mode is the only extra field. Both rows are scored together.
+    print()
+    print("scroll capture lands beside scan capture and is scored with it")
+
+    response = send([
+        post(801, body="A post read while auto-scroll walked the feed itself."),
+        dict(post(802, body="A post read because the user scrolled past it."),
+             capture_mode="scroll"),
+        dict(post(803, body="A post whose mode was not a real mode at all."),
+             capture_mode="nope"),
+    ])
+    # post() ids are p801 etc. The helper uses fb_post_id "p%d" % n.
+    check("the mixed batch is accepted", response.status_code, 200)
+    with db.get_db() as conn:
+        modes = {r["fb_post_id"]: r["capture_mode"] for r in conn.execute(
+            "SELECT fb_post_id, capture_mode, source_id, likes, comments, shares, "
+            "posted_at, item_type, id FROM posts WHERE fb_post_id IN "
+            "('p801', 'p802', 'p803')")}
+        full = [dict(r) for r in conn.execute(
+            "SELECT * FROM posts WHERE fb_post_id IN ('p801', 'p802', 'p803')")]
+    check("a scan post defaults to scan", modes.get("p801"), "scan")
+    check("a scroll post is stored as scroll", modes.get("p802"), "scroll")
+    check("an unknown mode is stored as scan", modes.get("p803"), "scan")
+    import outliers
+    scored = outliers.score_posts(full)
+    scored_ids = sorted(s["fb_post_id"] for s in scored)
+    check("both modes go through the same scorer", scored_ids, ["p801", "p802", "p803"])
+    by_mode = {s["fb_post_id"]: s.get("capture_mode") for s in scored}
+    check("  and the mode is still on the scored row", by_mode.get("p802"), "scroll")
+
     shutil.rmtree(tmp, ignore_errors=True)
 
     print()

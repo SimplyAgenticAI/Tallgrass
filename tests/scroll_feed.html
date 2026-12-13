@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Growth Lab | Facebook</title>
+</head>
+<body>
+<div id="feed" role="feed"></div>
+<script>
+/* Just enough of the extension APIs for the content script to boot and to
+ * record what it would have posted to /api/capture. */
+window.__received = [];
+window.chrome = {
+  runtime: {
+    id: "scroll-harness",
+    lastError: null,
+    getManifest: function () { return { version: "31.5" }; },
+    sendMessage: function (msg, cb) {
+      window.chrome.runtime.lastError = null;
+      if (msg && msg.type === "OUTLIER_CAPTURE") window.__received.push(msg);
+      if (cb) cb({ ok: true, new: (msg && msg.posts) ? msg.posts.length : 0 });
+    },
+    connect: function () {
+      return {
+        onMessage: { addListener: function () {} },
+        onDisconnect: { addListener: function () {} },
+        postMessage: function () {},
+        disconnect: function () {}
+      };
+    },
+    onMessage: { addListener: function () {} }
+  },
+  storage: {
+    local: {
+      get: function (keys, cb) {
+        var store = window.__store || (window.__store = { enabled: true });
+        var out = {};
+        var list = Array.isArray(keys) ? keys : Object.keys(store);
+        list.forEach(function (k) { if (store[k] !== undefined) out[k] = store[k]; });
+        if (cb) cb(out);
+      },
+      set: function (obj, cb) {
+        window.__store = Object.assign(window.__store || {}, obj);
+        if (cb) cb();
+      },
+      remove: function (keys, cb) {
+        var store = window.__store || {};
+        (Array.isArray(keys) ? keys : [keys]).forEach(function (k) { delete store[k]; });
+        if (cb) cb();
+      }
+    },
+    onChanged: { addListener: function () {} }
+  }
+};
+</script>
+<script src="/extension/content.js"></script>
+<script>
+function article(i) {
+  var art = document.createElement("div");
+  art.setAttribute("role", "article");
+  art.setAttribute("aria-posinset", String(i));
+  var head = document.createElement("a");
+  head.setAttribute("role", "link");
+  head.href = "https://www.facebook.com/author.person." + i;
+  head.textContent = "Author Person " + i;
+  art.appendChild(head);
+  var body = document.createElement("div");
+  body.setAttribute("dir", "auto");
+  body.textContent = "Virtual post number " + i + " with enough caption text to keep and score.";
+  art.appendChild(body);
+  var perma = document.createElement("a");
+  perma.href = "https://www.facebook.com/groups/growth/posts/" + (100000 + i);
+  perma.textContent = i + "h";
+  art.appendChild(perma);
+  var counts = document.createElement("div");
+  counts.setAttribute("aria-label", (20 + i) + " reactions");
+  art.appendChild(counts);
+  var share = document.createElement("div");
+  share.setAttribute("aria-label", "Send this to friends or post it on your profile");
+  art.appendChild(share);
+  var bar = document.createElement("div");
+  bar.setAttribute("role", "button");
+  bar.setAttribute("aria-label", "Like");
+  bar.textContent = "Like Comment Share";
+  art.appendChild(bar);
+  return art;
+}
+
+window.__runVirtual = async function (spec) {
+  var total = spec.total || 80;
+  var skip = spec.skip || {};
+  var back = spec.back == null ? 15 : spec.back;
+  var perSec = spec.perSec || 30;
+  var feed = document.getElementById("feed");
+  var rendered = {};
+  var live = [];
+  function mount(i) {
+    if (skip[i]) return null;
+    var node = article(i);
+    feed.appendChild(node);
+    rendered[i] = true;
+    live.push(node);
+    return node;
+  }
+  function trim(windowSize) {
+    while (live.length > windowSize) {
+      var old = live.shift();
+      if (old.parentNode) old.parentNode.removeChild(old);
+    }
+  }
+  if (!window.__outlier || !window.__outlier.startScrollCapture) {
+    throw new Error("scroll capture did not load");
+  }
+  window.__outlier.startScrollCapture();
+  if (spec.burst) {
+    for (var i = 1; i <= total; i++) {
+      mount(i);
+      trim(1);
+    }
+  } else {
+    var perFrame = Math.max(1, Math.round(perSec / 60));
+    var next = 1;
+    while (next <= total) {
+      for (var k = 0; k < perFrame && next <= total; k++) {
+        mount(next);
+        next++;
+        trim(4);
+      }
+      await new Promise(function (r) { requestAnimationFrame(r); });
+    }
+  }
+  var revived = 0;
+  for (var j = 1; j <= total && revived < back; j++) {
+    if (!rendered[j]) continue;
+    var again = article(j);
+    feed.appendChild(again);
+    again.remove();
+    revived++;
+  }
+  await new Promise(function (r) { setTimeout(r, 50); });
+  window.__outlier.flushScrollNow();
+  await new Promise(function (r) { setTimeout(r, 400); });
+  window.__outlier.flushScrollNow();
+  var report = window.__outlier.scrollReport();
+  var ids = {};
+  var duplicateUploads = 0;
+  (window.__received || []).forEach(function (msg) {
+    (msg.posts || []).forEach(function (post) {
+      if (ids[post.fb_post_id]) duplicateUploads++;
+      ids[post.fb_post_id] = true;
+    });
+  });
+  return {
+    name: spec.name,
+    perSec: spec.burst ? "burst" : perSec,
+    rendered: Object.keys(rendered).length,
+    captured: report.captured,
+    duplicates: report.duplicates,
+    duplicateUploads: duplicateUploads,
+    gaps: report.gaps,
+    missing: report.missing,
+    uploaded: Object.keys(ids).length,
+    warning: report.warning
+  };
+};
+</script>
+</body>
+</html>

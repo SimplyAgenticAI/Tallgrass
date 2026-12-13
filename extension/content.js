@@ -33,6 +33,22 @@
   var SEEN = new Set();
   var IMAGES_SEEN = {};   // one post per image; see the note at the assignment
   var QUEUE = [];
+  var SCROLL_BUFFER = [];
+  var SCROLL_INFLIGHT = null;
+  var SCROLL_PERMALINKS = new Set();
+  var SCROLL_FLUSH_TIMER = null;
+  var SCROLL_RETRY_TIMER = null;
+  var SCROLL_RETRY_MS = 500;
+  var SCROLL_PERSIST_TIMER = null;
+  var scrollCapturing = false;
+  var scrollUsed = false;
+  var scrollDupes = 0;
+  var scrollSince = 0;
+  var POS_SEEN = new Set();
+  var POS_CAPTURED = new Set();
+  var PENDING_KEY = "tallgrassScrollPending";
+  var SCROLL_BATCH = 25;
+  var lastPersisted = null;
   /* When the queue last went from empty to not, or 0 while it is empty.
    * A healthy scan always has a few posts waiting for the next send, so a
    * queue is only worth showing once it has been waiting a while. */
@@ -134,13 +150,21 @@
      * the URL already says otherwise by the time this runs.
      */
     if (QUEUE.length && lastKnownSource) flush(lastKnownSource);
+    var hadScroll = scrollUsed || SCROLL_BUFFER.length || SCROLL_INFLIGHT;
+    if (SCROLL_BUFFER.length || SCROLL_INFLIGHT) flushScrollNow();
 
     currentSourceId = id;
     SEEN = new Set();
+    SCROLL_PERMALINKS = new Set();
+    POS_SEEN = new Set();
+    POS_CAPTURED = new Set();
+    scrollDupes = 0;
+    scrollUsed = false;
     IMAGES_SEEN = {};
     QUEUE = [];
     queueSince = 0;
     STATS = blankStats();
+    if (hadScroll) persistScrollNow();
     if (source) logLine("— " + source.name.slice(0, 30) + " —");
     return true;
   }
@@ -2646,6 +2670,807 @@
            Math.round(PASS.max) + " ms";
   }
 
+  function captureArticle(article, verdict, source, mode) {
+    mode = mode === "scroll" ? "scroll" : "scan";
+    if (!verdict || typeof verdict !== "object") {
+      verdict = { isPost: true, confident: false, why: "unclassified" };
+    }
+    /* One element is one post — but "captured" is not always "captured
+     * completely".
+     *
+     * Marking the element on the first read stopped eight posts becoming
+     * forty-six rows. It also froze whatever was on screen at that instant:
+     * a post read while Facebook was still filling in its reaction count
+     * was marked done and never looked at again, so it stayed at zero
+     * forever. Scrolling past quickly made that the common case.
+     *
+     * So a post that was captured WITHOUT its numbers is read again on
+     * later sweeps, and re-sent if the second look is better. The id no
+     * longer includes the counts, so the dashboard updates that row
+     * instead of adding another.
+     */
+    var prior = article.__tallgrassCaptured;
+    if (prior && prior.complete) return false;
+    if (article.__tallgrassDead) return false;
+
+
+    /* Comments are counted and skipped, never captured.
+     *
+     * Facebook previews one or two replies under a post, chosen by "Most
+     * relevant" — its own algorithm, not an engagement ranking. Ranking
+     * two samples drawn from a hundred and ninety five by someone else is
+     * not a ranking, so they are of no use here.
+     *
+     * The test is "am I SURE this is a comment", not "am I sure this is a
+     * post". classify needs a score of 2 to call something a post, and an
+     * article with no recognisable signals scores 0 — requiring positive
+     * proof of post-ness is what once discarded everything and captured
+     * nothing at all. Skipping only CONFIDENT comments (nested in another
+     * article, an aria-label saying so, or a clearly negative score) keeps
+     * the ambiguous ones, which is the safe direction to be wrong in.
+     */
+    if (verdict.confident && !verdict.isPost) {
+      STATS.commentsSkipped++;
+      return false;
+    }
+
+    STATS.candidates++;
+
+    var bar = findActionBar(article);
+    var author = extractAuthor(article, bar);
+
+    /* On the home feed each post is filed under its own origin, and posts
+     * whose origin can't be read — or that are ads/suggestions — are skipped
+     * rather than dumped under the feed. effectiveSource is what the post is
+     * attributed to: its own origin on the feed, the page's source elsewhere.
+     */
+    var onFeed = !!(source && source.isFeed);
+    var effectiveSource = source;
+    if (onFeed) {
+      if (isSponsoredOrSuggested(article)) {
+        if (!article.__tallgrassSkipped) { article.__tallgrassSkipped = true; STATS.skipped++; }
+        giveUp(article);
+        return false;
+      }
+      effectiveSource = extractPostSource(article, author, bar);
+      if (!effectiveSource) {
+        if (!article.__tallgrassSkipped) { article.__tallgrassSkipped = true; STATS.skipped++; }
+        giveUp(article);
+        return false;
+      }
+    }
+
+    var body = extractBody(article, author.name, bar);
+    var permalink = extractPermalink(article);
+
+    /* Everything is read BEFORE the keep-or-skip decision, because all of
+     * it is part of that decision.
+     *
+     * Requiring a caption first threw away entire categories of real post:
+     * photo posts with no words typed, and memes whose words are rendered
+     * into the graphic — often a group's best performers, so it did not
+     * merely lose rows, it biased the median the survivors were scored
+     * against.
+     */
+    var engagement = extractEngagement(article, bar);
+    var media = extractMedia(article, bar);
+
+    // Whether anything was actually read, as opposed to defaulting to zero.
+    // "0 reactions" claims the post got none; "not read" says nothing could
+    // be found. Different facts, and the dashboard reports the difference.
+    //
+    // video_plays used to be in this list and must never be again. Plays are
+    // not one of the three counts anything is scored on, and a video post
+    // renders its plays line before its reaction bar - often instead of it.
+    // So a reel with "52K plays" and no readable reactions was sent as a post
+    // that HAD been read, carrying an engagement of zero. A video-first page
+    // is mostly those, they dragged its median to nothing, and because they
+    // claimed to have been read, the guard that withholds a verdict when too
+    // little could be read stayed quiet. A page doing thousands of reactions
+    // a post was reported as dead and offered up as one to leave.
+    //
+    // The play count is still captured and still sent. It is just not
+    // evidence about reactions, comments or shares.
+    var engagementRead = !!(engagement.likes || engagement.comments ||
+                            engagement.shares);
+
+    // Words rendered into the graphic rather than typed. Facebook runs OCR
+    // for screen readers and publishes it in the image's alt, so a meme
+    // carries its whole message there.
+    var bodyFromImage = false;
+    if ((!body || body.length < 12) && media.image_text) {
+      body = media.image_text;
+      bodyFromImage = true;
+    }
+
+    // "Text" that is only the author's name echoed out of the header is a
+    // header, not a caption. Checked against the whole name and against each
+    // part of it, because a block holding only the first name is not equal
+    // to the name and was getting through.
+    if (body && body.replace(/\s+/g, " ") === author.name) body = "";
+    if (body && isBareNamePart(body, author.name)) body = "";
+    // And the reader's own name, which arrives from Facebook's furniture
+    // rather than from any author on the page.
+    if (body && isViewerName(body)) body = "";
+
+    var hasText = !!body && body.length >= 12;
+    var hasMedia = !!(media.image_url || media.has_video);
+
+    // A shell has none of the three.
+    if (!hasText && !hasMedia && !engagementRead) {
+      // Counted once per element, not once per sweep. The passive scan
+      // re-reads the page every second or so, so an article skipped here
+      // was re-counted every pass — the number climbed steadily while the
+      // user was not even scrolling, which read as runaway activity.
+      if (!article.__tallgrassSkipped) {
+        article.__tallgrassSkipped = true;
+        STATS.skipped++;
+      }
+      giveUp(article);
+      return false;
+    }
+
+    /* Deliberately no counts in the id.
+     *
+     * They were included to tell two caption-less posts by the same author
+     * apart — but Facebook fills counts in progressively, so the id changed
+     * as the numbers arrived and the same post could not be recognised
+     * across sweeps. The timestamp and the image do that job and hold
+     * still. A stable id is what lets a post be re-sent with better numbers
+     * and UPDATE its row rather than duplicate it.
+     */
+    var postId = extractPostId(article, permalink, body, author.name, {
+      posted: extractTimestamp(article) || "",
+      image: media.image_url || ""
+    });
+    // SEEN guards against capturing the same post twice from DIFFERENT
+    // elements. A re-read of an element already captured is a deliberate
+    // refresh, so it must not be blocked here.
+    if (!postId) { giveUp(article); return false; }
+    if (!prior && mode === "scroll" && permalink && SCROLL_PERMALINKS.has(permalink)) {
+      scrollDupes++;
+      giveUp(article);
+      return false;
+    }
+    if (!prior && SEEN.has(postId)) {
+      if (mode === "scroll") scrollDupes++;
+      giveUp(article);
+      return false;
+    }
+
+    /* The target is a target, not a suggestion.
+     *
+     * It was only ever checked in the auto-scroll loop, so the passive
+     * sweep — which runs whether or not a scan is going — carried straight
+     * past it. Setting 200 and watching it reach 700, still climbing with
+     * nothing running, was this.
+     */
+    if (SEEN.size >= maxPosts) {
+      if (autoScrolling) {
+        stopAutoScroll(null, "Target reached — " + SEEN.size + " posts");
+      }
+      if (scrollCapturing) {
+        stopScrollCapture(null, "Target reached. " + SEEN.size + " posts captured.");
+      }
+      return false;
+    }
+
+    /* One image cannot belong to several posts.
+     *
+     * When a container over-reached it took its neighbour's picture too,
+     * and the same photograph appeared on post after post in the
+     * dashboard. Containers are bounded properly now, but a repeat is
+     * still evidence of an over-reach, so the image is dropped rather than
+     * attached to a post it does not belong to.
+     */
+    if (media.image_url) {
+      if (IMAGES_SEEN[media.image_url]) {
+        media.image_url = null;
+        media.image_count = 0;
+        hasMedia = !!media.has_video;
+      } else {
+        IMAGES_SEEN[media.image_url] = true;
+      }
+    }
+
+    /* Complete enough to stop looking.
+     *
+     * "Any count at all" was too lenient: Facebook often has the comment
+     * tally rendered before the reaction summary arrives, so a post was
+     * marked done while the number that matters most was still missing —
+     * and it stayed at zero reactions forever. Reactions are the last to
+     * appear and the heaviest in the score, so they are what settles it.
+     *
+     * Capped at three reads so a post that genuinely has no reactions is
+     * not re-examined on every sweep for the rest of the scan.
+     */
+    var reads = (prior ? prior.reads : 0) + 1;
+    var complete = (engagement.likes > 0 && (hasText || hasMedia)) || reads >= 3;
+
+    /* Built BEFORE the post is counted as captured.
+     *
+     * SEEN.add used to run first, with the last two fields still being
+     * extracted inside the object literal below it. Anything that threw in
+     * there — and these read the live page, so they can — left the post
+     * marked as captured and never queued. That is the captured counter
+     * climbing while sent stays at zero, which is indistinguishable from a
+     * delivery failure and is not one.
+     *
+     * The optional fields are also individually non-fatal now. A post is
+     * worth keeping without its type or its date; it is worth nothing if
+     * reading either can stop it being sent.
+     */
+    var payload = {
+      // Keyed on the post's OWN origin, so the same post captured from its
+      // group directly and from the feed lands on one row, not two.
+      fb_post_id: effectiveSource.fb_id + "-" + postId,
+      body: body,
+      permalink: permalink,
+      post_type: optional(function () { return extractPostType(article); }, "text"),
+      posted_at: optional(function () { return extractTimestamp(article); }, null),
+      author_name: author.name,
+      author_url: author.url,
+      likes: engagement.likes,
+      comments: engagement.comments,
+      shares: engagement.shares,
+      video_plays: engagement.video_plays,
+      item_type: "post",
+      image_url: media.image_url,
+      image_count: media.image_count,
+      has_video: media.has_video,
+      // Both were being computed and thrown away. They are what lets the
+      // dashboard say something true about a photo post that carries no
+      // typed words, instead of remixing off an empty body.
+      image_text: cut(media.image_text || "", 5000),
+      image_desc: cut(media.image_desc || "", 500),
+      body_from_image: bodyFromImage ? 1 : 0,
+      engagement_read: engagementRead ? 1 : 0,
+      capture_mode: mode
+    };
+
+    // On the feed the server files each post under the origin it carries. Off
+    // the feed there is one page-level source and no per-post source is sent.
+    if (onFeed) {
+      payload.source = {
+        fb_id: effectiveSource.fb_id, kind: effectiveSource.kind,
+        name: effectiveSource.name, url: effectiveSource.url
+      };
+    }
+
+    var isNew = false;
+    if (prior) {
+      // Already in the dashboard. Only worth re-sending if this read is
+      // genuinely better than the last one.
+      var better = (engagement.likes > (prior.likes || 0)) ||
+                   (engagementRead && !prior.engagementRead) ||
+                   (body && body.length > prior.bodyLength + 40);
+      article.__tallgrassCaptured = {
+        complete: complete,
+        reads: reads,
+        likes: Math.max(engagement.likes, prior.likes || 0),
+        engagementRead: engagementRead || prior.engagementRead,
+        bodyLength: Math.max(body ? body.length : 0, prior.bodyLength)
+      };
+      if (!better) return false;
+      STATS.refreshed++;
+    } else {
+      article.__tallgrassCaptured = {
+        complete: complete,
+        reads: reads,
+        likes: engagement.likes,
+        engagementRead: engagementRead,
+        bodyLength: body ? body.length : 0
+      };
+      SEEN.add(postId);
+      if (permalink) SCROLL_PERMALINKS.add(permalink);
+      isNew = true;
+    }
+    if (engagementRead) STATS.withEngagement++;
+    if (engagement.comments > 0) STATS.withComments++;
+    if (engagement.shares > 0) STATS.withShares++;
+    if (hasMedia) STATS.withMedia++;
+    maybeAutoReport();
+    logLine(engagement.likes + "r " +
+            engagement.comments + "c " + engagement.shares + "s  " +
+            body.slice(0, 30));
+
+    holdCaptured(payload, mode, source);
+    return isNew;
+  }
+
+  /* Manual scroll capture.
+   *
+   * Scan mode waits for the feed to settle, then reads whatever is still
+   * mounted. A virtualized feed deletes posts as they leave the viewport, so
+   * that wait drops anything the user scrolls past quickly. This mode reads
+   * a post in the same turn the node is inserted, queues it locally, and
+   * uploads in batches. The queue is also written to extension storage so a
+   * closed tab or a failed request can be sent later.
+   *
+   * Only posts Facebook actually inserts can be captured. Holes in
+   * aria-posinset, when Facebook numbers the feed in order, are reported
+   * as likely gaps. They are not filled in.
+   */
+
+  function posinsetOf(el) {
+    var node = el;
+    for (var i = 0; node && i < 8; i++) {
+      if (node.getAttribute) {
+        var num = parseInt(node.getAttribute("aria-posinset"), 10);
+        if (num > 0) return num;
+      }
+      node = node.parentElement;
+    }
+    return 0;
+  }
+
+  function nodeInDocument(el) {
+    if (!el) return false;
+    if (el.isConnected === true) return true;
+    if (el.isConnected === false) return false;
+    var node = el;
+    while (node) {
+      if (node === document.body || node === document.documentElement) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function gapInfo() {
+    var nums = [];
+    POS_SEEN.forEach(function (n) { nums.push(n); });
+    if (nums.length < 2) {
+      return { missing: [], seen: nums.length, captured: POS_CAPTURED.size, jumped: false };
+    }
+    nums.sort(function (a, b) { return a - b; });
+    var min = nums[0];
+    var max = nums[nums.length - 1];
+    // A wild jump is a numbering reset or a different list, not 40,000
+    // missed posts. Say the count is unreliable instead of inventing one.
+    if (max - min > 5000) {
+      return { missing: [], seen: nums.length, captured: POS_CAPTURED.size, jumped: true };
+    }
+    var have = {};
+    for (var i = 0; i < nums.length; i++) have[nums[i]] = true;
+    var missing = [];
+    for (var n = min; n <= max; n++) if (!have[n]) missing.push(n);
+    return { missing: missing, seen: nums.length, captured: POS_CAPTURED.size, jumped: false };
+  }
+
+  function gapWarning() {
+    if (!scrollUsed) return "";
+    var info = gapInfo();
+    if (info.jumped) {
+      return "Captured " + SEEN.size + ". Feed position numbers jumped, so missed posts could not be counted. Only posts Facebook actually draws are captured.";
+    }
+    if (!info.missing.length) return "";
+    var shown = info.missing.slice(0, 6).join(", ");
+    var tail = info.missing.length > 6 ? ", ..." : "";
+    var positions = info.missing.length === 1
+      ? "Feed position " + shown + " was not rendered"
+      : "Feed positions " + shown + tail + " were not rendered";
+    return "Captured " + SEEN.size + ". " + positions +
+      ", so those posts were missed. Only posts Facebook actually draws are captured.";
+  }
+
+  function collectPendingItems() {
+    var items = [];
+    if (SCROLL_INFLIGHT && SCROLL_INFLIGHT.items) {
+      for (var i = 0; i < SCROLL_INFLIGHT.items.length; i++) items.push(SCROLL_INFLIGHT.items[i]);
+    }
+    for (var j = 0; j < SCROLL_BUFFER.length; j++) items.push(SCROLL_BUFFER[j]);
+    return items;
+  }
+
+  function pendingSnapshot() {
+    var seenIds = [];
+    SEEN.forEach(function (id) { seenIds.push(id); });
+    var permalinks = [];
+    SCROLL_PERMALINKS.forEach(function (p) { permalinks.push(p); });
+    var posSeen = [];
+    POS_SEEN.forEach(function (n) { posSeen.push(n); });
+    var posCaptured = [];
+    POS_CAPTURED.forEach(function (n) { posCaptured.push(n); });
+    return {
+      posts: collectPendingItems(),
+      seenIds: seenIds,
+      permalinks: permalinks,
+      posSeen: posSeen,
+      posCaptured: posCaptured,
+      source: lastKnownSource || null,
+      savedAt: Date.now()
+    };
+  }
+
+  function scheduleScrollPersist() {
+    if (SCROLL_PERSIST_TIMER) return;
+    SCROLL_PERSIST_TIMER = setTimeout(function () {
+      SCROLL_PERSIST_TIMER = null;
+      persistScrollNow();
+    }, 100);
+  }
+
+  function persistScrollNow() {
+    if (SCROLL_PERSIST_TIMER) {
+      clearTimeout(SCROLL_PERSIST_TIMER);
+      SCROLL_PERSIST_TIMER = null;
+    }
+    if (!contextAlive()) return;
+    var snap = pendingSnapshot();
+    lastPersisted = snap;
+    try {
+      if (!snap.posts.length && !snap.seenIds.length) {
+        if (chrome.storage.local.remove) chrome.storage.local.remove(PENDING_KEY, function () {});
+        return;
+      }
+      var payload = {};
+      payload[PENDING_KEY] = snap;
+      chrome.storage.local.set(payload, function () {
+        if (chrome.runtime && chrome.runtime.lastError && !STATS.lastError) {
+          STATS.lastError = "Could not save unsent posts on this device. They are still queued in this tab.";
+          renderHud();
+        }
+      });
+    } catch (err) {
+      if (!STATS.lastError) {
+        STATS.lastError = "Could not save unsent posts on this device. They are still queued in this tab.";
+      }
+    }
+  }
+
+  function enqueueScroll(payload, source) {
+    if (!payload || !payload.fb_post_id) return;
+    var id = payload.fb_post_id;
+    for (var i = 0; i < SCROLL_BUFFER.length; i++) {
+      if (SCROLL_BUFFER[i].post.fb_post_id === id) {
+        if ((payload.likes || 0) >= (SCROLL_BUFFER[i].post.likes || 0)) {
+          SCROLL_BUFFER[i].post = payload;
+          SCROLL_BUFFER[i].source = source || SCROLL_BUFFER[i].source;
+        }
+        scheduleScrollPersist();
+        return;
+      }
+    }
+    if (!scrollSince) scrollSince = Date.now();
+    SCROLL_BUFFER.push({ post: payload, source: source || lastKnownSource || null });
+    if (SCROLL_BUFFER.length % 10 === 0) persistScrollNow();
+    else scheduleScrollPersist();
+    if (SCROLL_BUFFER.length >= (SCROLL_BUFFER.length > 200 ? 100 : SCROLL_BATCH)) flushScrollNow();
+    else scheduleScrollFlush(150);
+  }
+
+  function holdCaptured(payload, mode, source) {
+    if (mode === "scroll") {
+      enqueueScroll(payload, source);
+      return;
+    }
+    QUEUE.push(payload);
+    syncQueueClock();
+  }
+
+  function scheduleScrollFlush(delay) {
+    if (SCROLL_FLUSH_TIMER) clearTimeout(SCROLL_FLUSH_TIMER);
+    SCROLL_FLUSH_TIMER = setTimeout(function () {
+      SCROLL_FLUSH_TIMER = null;
+      flushScrollNow();
+    }, delay == null ? 150 : delay);
+  }
+
+  function flushScrollNow() {
+    if (SCROLL_FLUSH_TIMER) {
+      clearTimeout(SCROLL_FLUSH_TIMER);
+      SCROLL_FLUSH_TIMER = null;
+    }
+    var guard = 0;
+    while (SCROLL_BUFFER.length && !SCROLL_INFLIGHT && guard < 40) {
+      guard++;
+      sendScrollBatch();
+    }
+  }
+
+  function sendScrollBatch() {
+    if (SCROLL_INFLIGHT || !SCROLL_BUFFER.length) return;
+    if (!contextAlive()) return;
+    var source = SCROLL_BUFFER[0].source || detectSource() || lastKnownSource;
+    if (!source || !source.fb_id) return;
+    var limit = SCROLL_BUFFER.length > 200 ? 100 : SCROLL_BATCH;
+    var items = [];
+    var keep = [];
+    for (var i = 0; i < SCROLL_BUFFER.length; i++) {
+      var item = SCROLL_BUFFER[i];
+      var itemSource = item.source || source;
+      var same = itemSource && itemSource.fb_id === source.fb_id;
+      if (same && items.length < limit) items.push(item);
+      else keep.push(item);
+    }
+    if (!items.length) return;
+    SCROLL_BUFFER = keep;
+    var posts = items.map(function (item) { return item.post; });
+    SCROLL_INFLIGHT = { items: items, posts: posts };
+    syncScrollClock();
+    chrome.runtime.sendMessage(
+      { type: "OUTLIER_CAPTURE", source: source, posts: posts },
+      function (response) {
+        var failed = !!(chrome.runtime && chrome.runtime.lastError) || !response || !response.ok;
+        if (response && response.retryable === false) {
+          SCROLL_INFLIGHT = null;
+          syncScrollClock();
+          stopScrollCapture(response.error || "Dashboard refused the batch.", null, { quiet: true, hold: true });
+          persistScrollNow();
+          return;
+        }
+        if (failed) {
+          SCROLL_BUFFER = items.concat(SCROLL_BUFFER);
+          SCROLL_INFLIGHT = null;
+          syncScrollClock();
+          var why = (response && response.error) ||
+            (chrome.runtime && chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+            "Could not reach the dashboard. Saved on this device and retrying.";
+          STATS.lastError = why;
+          persistScrollNow();
+          renderHud();
+          if (SCROLL_RETRY_TIMER) clearTimeout(SCROLL_RETRY_TIMER);
+          var wait = SCROLL_RETRY_MS;
+          SCROLL_RETRY_MS = Math.min(SCROLL_RETRY_MS * 2, 15000);
+          SCROLL_RETRY_TIMER = setTimeout(function () {
+            SCROLL_RETRY_TIMER = null;
+            flushScrollNow();
+          }, wait);
+          return;
+        }
+        SCROLL_RETRY_MS = 500;
+        SCROLL_INFLIGHT = null;
+        syncScrollClock();
+        STATS.sent += posts.length;
+        STATS.added += response.new || 0;
+        STATS.lastError = null;
+        var short = (response.over_cap || 0) + (response.throttled || 0);
+        if (short) {
+          STATS.lastError = short + " post" + (short === 1 ? "" : "s") +
+            (response.over_cap ? " went past your plan's limit" : " were over the hourly limit") +
+            " and weren't stored.";
+        }
+        logLine("sent " + posts.length + ", " + (response.new || 0) + " new");
+        persistScrollNow();
+        renderHud();
+        if (SCROLL_BUFFER.length) scheduleScrollFlush(0);
+      }
+    );
+  }
+
+  function syncScrollClock() {
+    var waiting = SCROLL_BUFFER.length || (SCROLL_INFLIGHT && SCROLL_INFLIGHT.items.length);
+    if (!waiting) scrollSince = 0;
+    else if (!scrollSince) scrollSince = Date.now();
+  }
+
+  function restorePending(snap) {
+    if (!snap || typeof snap !== "object") return;
+    var posts = snap.posts || [];
+    for (var i = 0; i < posts.length; i++) {
+      var item = posts[i];
+      if (!item) continue;
+      if (item.post && item.post.fb_post_id) SCROLL_BUFFER.push(item);
+      else if (item.fb_post_id) SCROLL_BUFFER.push({ post: item, source: snap.source || null });
+    }
+    var here = null;
+    try { here = detectSource(); } catch (err) { here = null; }
+    if (here && snap.source && here.fb_id === snap.source.fb_id) {
+      currentSourceId = here.fb_id;
+      lastKnownSource = here;
+      (snap.seenIds || []).forEach(function (id) { if (id) SEEN.add(id); });
+      (snap.permalinks || []).forEach(function (p) { if (p) SCROLL_PERMALINKS.add(p); });
+      (snap.posSeen || []).forEach(function (n) { if (n) POS_SEEN.add(n); });
+      (snap.posCaptured || []).forEach(function (n) { if (n) POS_CAPTURED.add(n); });
+      if (POS_SEEN.size) scrollUsed = true;
+    } else if (snap.source) {
+      lastKnownSource = lastKnownSource || snap.source;
+    }
+    if (SCROLL_BUFFER.length) {
+      scrollSince = Date.now();
+      flushScrollNow();
+    }
+  }
+
+  function feedUnitOf(node) {
+    var n = node;
+    for (var i = 0; n && i < 12; i++) {
+      if (n.getAttribute &&
+          (n.hasAttribute("aria-posinset") ||
+           (n.getAttribute("role") === "article" && !isCommentArticle(n)))) {
+        return n;
+      }
+      n = n.parentElement;
+    }
+    return null;
+  }
+
+  function isElementNode(el) {
+    if (!el) return false;
+    if (el.nodeType === 3 || el.nodeType === 8) return false;
+    if (el.nodeType === 1) return true;
+    // The offline DOM stub has no nodeType. A tag is enough.
+    return !!(el.tagName || el.getAttribute);
+  }
+
+  function ingestScrollElement(el) {
+    if (!scrollCapturing || !enabled || !isElementNode(el)) return false;
+    if (hud && hud.contains && hud.contains(el)) return false;
+    if (el.__tallgrassDead) return false;
+    try {
+      if (isCommentArticle(el) || isChatBubble(el)) return false;
+    } catch (err) { return false; }
+    var pos = posinsetOf(el);
+    if (pos) POS_SEEN.add(pos);
+    if (nodeInDocument(el)) {
+      try {
+        if (document.querySelector && document.querySelector('[role="feed"]') &&
+            el.closest && !el.closest('[role="feed"]')) return false;
+        if (el.closest && el.closest(NOT_FEED)) return false;
+      } catch (err) { /* keep going; a selector miss is not a drop */ }
+    }
+    var source = null;
+    try { source = detectSource() || lastKnownSource; } catch (err) { source = lastKnownSource; }
+    if (!source) {
+      STATS.lastError = "Not on a group, page, or profile.";
+      renderHud();
+      return false;
+    }
+    lastKnownSource = source;
+    if (source.fb_id && currentSourceId && source.fb_id !== currentSourceId) {
+      resetForSource(source);
+      if (scrollCapturing) scrollUsed = true;
+    } else if (source.fb_id && !currentSourceId) {
+      currentSourceId = source.fb_id;
+    }
+    var verdict = null;
+    if (el.__tallgrassVerdict && isSettled(el)) verdict = el.__tallgrassVerdict;
+    if (!verdict) {
+      try { verdict = classify(el); }
+      catch (err) { verdict = { isPost: true, confident: false, why: "classify failed" }; }
+      el.__tallgrassVerdict = verdict;
+    }
+    var isNew = false;
+    try {
+      isNew = !!captureArticle(el, verdict, source, "scroll");
+    } catch (err) {
+      STATS.lastError = "Scroll capture failed: " +
+        (err && err.message ? err.message : String(err)).slice(0, 70);
+    }
+    if (isNew && pos) POS_CAPTURED.add(pos);
+    if (scrollIO && nodeInDocument(el)) {
+      try { scrollIO.observe(el); } catch (err) {}
+    }
+    return isNew;
+  }
+
+  function considerInserted(node, seen) {
+    if (!isElementNode(node) || seen.has(node)) return;
+    if (hud && (node === hud || (hud.contains && hud.contains(node)))) return;
+    seen.add(node);
+    var units = [];
+    if (node.getAttribute &&
+        (node.hasAttribute("aria-posinset") ||
+         (node.getAttribute("role") === "article" && !isCommentArticle(node)))) {
+      units.push(node);
+    }
+    if (node.querySelectorAll) {
+      try {
+        var marked = node.querySelectorAll("[aria-posinset], div[role='article']");
+        for (var i = 0; i < marked.length; i++) {
+          if (!isCommentArticle(marked[i])) units.push(marked[i]);
+        }
+      } catch (err) {}
+    }
+    var ancestor = feedUnitOf(node);
+    if (ancestor) units.push(ancestor);
+    var ingested = new Set();
+    for (var u = 0; u < units.length; u++) {
+      if (!units[u] || ingested.has(units[u])) continue;
+      ingested.add(units[u]);
+      if (!seen.has(units[u])) seen.add(units[u]);
+      ingestScrollElement(units[u]);
+    }
+  }
+
+  function onScrollMutations(mutations) {
+    if (!scrollCapturing || !enabled) return;
+    var seen = new Set();
+    for (var m = 0; m < mutations.length; m++) {
+      var added = mutations[m].addedNodes;
+      if (!added) continue;
+      for (var j = 0; j < added.length; j++) considerInserted(added[j], seen);
+    }
+  }
+
+  var scrollObserver = null;
+  var scrollIO = null;
+
+  function ensureScrollIO() {
+    if (scrollIO || typeof IntersectionObserver !== "function") return;
+    try {
+      scrollIO = new IntersectionObserver(function (entries) {
+        if (!scrollCapturing) return;
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i].isIntersecting) ingestScrollElement(entries[i].target);
+        }
+      }, { root: null, threshold: 0.01 });
+    } catch (err) {
+      scrollIO = null;
+    }
+  }
+
+  function startScrollCapture() {
+    if (scrollCapturing) return;
+    if (!enabled) {
+      STATS.lastError = "Capture is turned off.";
+      renderHud();
+      return;
+    }
+    if (!contextAlive()) { handleOrphaned(); return; }
+    if (autoScrolling) stopAutoScroll(null);
+    scrollCapturing = true;
+    scrollUsed = true;
+    STATS.lastError = null;
+    STATS.done = null;
+    try { chrome.storage.local.set({ capturing: true }); } catch (err) {}
+    logLine("Scroll to capture is on.");
+    var source = null;
+    try { source = detectSource(); } catch (err) { source = null; }
+    if (source) {
+      if (currentSourceId && source.fb_id !== currentSourceId) resetForSource(source);
+      else {
+        currentSourceId = source.fb_id;
+        lastKnownSource = source;
+      }
+      scrollUsed = true;
+    }
+    ensureScrollIO();
+    var existing = [];
+    try { existing = feedArticles(); } catch (err) { existing = []; }
+    for (var i = 0; i < existing.length; i++) ingestScrollElement(existing[i]);
+    renderHud();
+  }
+
+  function stopScrollCapture(reason, done, opts) {
+    opts = opts || {};
+    var was = scrollCapturing;
+    scrollCapturing = false;
+    if (SCROLL_FLUSH_TIMER) { clearTimeout(SCROLL_FLUSH_TIMER); SCROLL_FLUSH_TIMER = null; }
+    if (SCROLL_RETRY_TIMER && opts.hold) { clearTimeout(SCROLL_RETRY_TIMER); SCROLL_RETRY_TIMER = null; }
+    if (reason) STATS.lastError = reason;
+    if (done) {
+      STATS.done = done;
+      logLine(done);
+    } else if (was && !opts.quiet && !reason) {
+      var line = "Scroll capture stopped. " + SEEN.size + " posts captured.";
+      STATS.done = line;
+      logLine(line);
+    }
+    try {
+      if (!autoScrolling) chrome.storage.local.set({ capturing: false });
+    } catch (err) {}
+    if (!opts.hold) flushScrollNow();
+    persistScrollNow();
+    renderHud();
+  }
+
+  function scrollReport() {
+    var info = gapInfo();
+    return {
+      captured: SEEN.size,
+      duplicates: scrollDupes,
+      gaps: info.missing.length,
+      missing: info.missing,
+      jumped: !!info.jumped,
+      buffered: collectPendingItems().length,
+      positionsSeen: info.seen,
+      positionsCaptured: POS_CAPTURED.size,
+      scrollCapturing: scrollCapturing,
+      warning: gapWarning()
+    };
+  }
+
   function scanPosts() {
     var started = (window.performance && performance.now) ? performance.now() : Date.now();
     try {
@@ -2746,7 +3571,7 @@
 
     articles.forEach(function (article, articleIndex) {
       try {
-        captureOne(article, articleIndex, source);
+        if (captureArticle(article, verdicts[articleIndex], source, "scan")) found++;
       } catch (err) {
         // scanPosts runs on a timer, so an exception here used to abort the
         // whole sweep and every sweep after it — silently, since the code
@@ -2763,296 +3588,8 @@
     renderHud();
     return found;
 
-    function captureOne(article, articleIndex, source) {
-      /* One element is one post — but "captured" is not always "captured
-       * completely".
-       *
-       * Marking the element on the first read stopped eight posts becoming
-       * forty-six rows. It also froze whatever was on screen at that instant:
-       * a post read while Facebook was still filling in its reaction count
-       * was marked done and never looked at again, so it stayed at zero
-       * forever. Scrolling past quickly made that the common case.
-       *
-       * So a post that was captured WITHOUT its numbers is read again on
-       * later sweeps, and re-sent if the second look is better. The id no
-       * longer includes the counts, so the dashboard updates that row
-       * instead of adding another.
-       */
-      var prior = article.__tallgrassCaptured;
-      if (prior && prior.complete) return;
-      if (article.__tallgrassDead) return;
-
-      var verdict = verdicts[articleIndex];
-
-      /* Comments are counted and skipped, never captured.
-       *
-       * Facebook previews one or two replies under a post, chosen by "Most
-       * relevant" — its own algorithm, not an engagement ranking. Ranking
-       * two samples drawn from a hundred and ninety five by someone else is
-       * not a ranking, so they are of no use here.
-       *
-       * The test is "am I SURE this is a comment", not "am I sure this is a
-       * post". classify needs a score of 2 to call something a post, and an
-       * article with no recognisable signals scores 0 — requiring positive
-       * proof of post-ness is what once discarded everything and captured
-       * nothing at all. Skipping only CONFIDENT comments (nested in another
-       * article, an aria-label saying so, or a clearly negative score) keeps
-       * the ambiguous ones, which is the safe direction to be wrong in.
-       */
-      if (verdict.confident && !verdict.isPost) {
-        STATS.commentsSkipped++;
-        return;
-      }
-
-      STATS.candidates++;
-
-      var bar = findActionBar(article);
-      var author = extractAuthor(article, bar);
-
-      /* On the home feed each post is filed under its own origin, and posts
-       * whose origin can't be read — or that are ads/suggestions — are skipped
-       * rather than dumped under the feed. effectiveSource is what the post is
-       * attributed to: its own origin on the feed, the page's source elsewhere.
-       */
-      var onFeed = !!(source && source.isFeed);
-      var effectiveSource = source;
-      if (onFeed) {
-        if (isSponsoredOrSuggested(article)) {
-          if (!article.__tallgrassSkipped) { article.__tallgrassSkipped = true; STATS.skipped++; }
-          giveUp(article);
-          return;
-        }
-        effectiveSource = extractPostSource(article, author, bar);
-        if (!effectiveSource) {
-          if (!article.__tallgrassSkipped) { article.__tallgrassSkipped = true; STATS.skipped++; }
-          giveUp(article);
-          return;
-        }
-      }
-
-      var body = extractBody(article, author.name, bar);
-      var permalink = extractPermalink(article);
-
-      /* Everything is read BEFORE the keep-or-skip decision, because all of
-       * it is part of that decision.
-       *
-       * Requiring a caption first threw away entire categories of real post:
-       * photo posts with no words typed, and memes whose words are rendered
-       * into the graphic — often a group's best performers, so it did not
-       * merely lose rows, it biased the median the survivors were scored
-       * against.
-       */
-      var engagement = extractEngagement(article, bar);
-      var media = extractMedia(article, bar);
-
-      // Whether anything was actually read, as opposed to defaulting to zero.
-      // "0 reactions" claims the post got none; "not read" says nothing could
-      // be found. Different facts, and the dashboard reports the difference.
-      //
-      // video_plays used to be in this list and must never be again. Plays are
-      // not one of the three counts anything is scored on, and a video post
-      // renders its plays line before its reaction bar - often instead of it.
-      // So a reel with "52K plays" and no readable reactions was sent as a post
-      // that HAD been read, carrying an engagement of zero. A video-first page
-      // is mostly those, they dragged its median to nothing, and because they
-      // claimed to have been read, the guard that withholds a verdict when too
-      // little could be read stayed quiet. A page doing thousands of reactions
-      // a post was reported as dead and offered up as one to leave.
-      //
-      // The play count is still captured and still sent. It is just not
-      // evidence about reactions, comments or shares.
-      var engagementRead = !!(engagement.likes || engagement.comments ||
-                              engagement.shares);
-
-      // Words rendered into the graphic rather than typed. Facebook runs OCR
-      // for screen readers and publishes it in the image's alt, so a meme
-      // carries its whole message there.
-      var bodyFromImage = false;
-      if ((!body || body.length < 12) && media.image_text) {
-        body = media.image_text;
-        bodyFromImage = true;
-      }
-
-      // "Text" that is only the author's name echoed out of the header is a
-      // header, not a caption. Checked against the whole name and against each
-      // part of it, because a block holding only the first name is not equal
-      // to the name and was getting through.
-      if (body && body.replace(/\s+/g, " ") === author.name) body = "";
-      if (body && isBareNamePart(body, author.name)) body = "";
-      // And the reader's own name, which arrives from Facebook's furniture
-      // rather than from any author on the page.
-      if (body && isViewerName(body)) body = "";
-
-      var hasText = !!body && body.length >= 12;
-      var hasMedia = !!(media.image_url || media.has_video);
-
-      // A shell has none of the three.
-      if (!hasText && !hasMedia && !engagementRead) {
-        // Counted once per element, not once per sweep. The passive scan
-        // re-reads the page every second or so, so an article skipped here
-        // was re-counted every pass — the number climbed steadily while the
-        // user was not even scrolling, which read as runaway activity.
-        if (!article.__tallgrassSkipped) {
-          article.__tallgrassSkipped = true;
-          STATS.skipped++;
-        }
-        giveUp(article);
-        return;
-      }
-
-      /* Deliberately no counts in the id.
-       *
-       * They were included to tell two caption-less posts by the same author
-       * apart — but Facebook fills counts in progressively, so the id changed
-       * as the numbers arrived and the same post could not be recognised
-       * across sweeps. The timestamp and the image do that job and hold
-       * still. A stable id is what lets a post be re-sent with better numbers
-       * and UPDATE its row rather than duplicate it.
-       */
-      var postId = extractPostId(article, permalink, body, author.name, {
-        posted: extractTimestamp(article) || "",
-        image: media.image_url || ""
-      });
-      // SEEN guards against capturing the same post twice from DIFFERENT
-      // elements. A re-read of an element already captured is a deliberate
-      // refresh, so it must not be blocked here.
-      if (!postId) { giveUp(article); return; }
-      if (!prior && SEEN.has(postId)) { giveUp(article); return; }
-
-      /* The target is a target, not a suggestion.
-       *
-       * It was only ever checked in the auto-scroll loop, so the passive
-       * sweep — which runs whether or not a scan is going — carried straight
-       * past it. Setting 200 and watching it reach 700, still climbing with
-       * nothing running, was this.
-       */
-      if (SEEN.size >= maxPosts) {
-        if (autoScrolling) {
-          stopAutoScroll(null, "Target reached — " + SEEN.size + " posts");
-        }
-        return;
-      }
-
-      /* One image cannot belong to several posts.
-       *
-       * When a container over-reached it took its neighbour's picture too,
-       * and the same photograph appeared on post after post in the
-       * dashboard. Containers are bounded properly now, but a repeat is
-       * still evidence of an over-reach, so the image is dropped rather than
-       * attached to a post it does not belong to.
-       */
-      if (media.image_url) {
-        if (IMAGES_SEEN[media.image_url]) {
-          media.image_url = null;
-          media.image_count = 0;
-          hasMedia = !!media.has_video;
-        } else {
-          IMAGES_SEEN[media.image_url] = true;
-        }
-      }
-
-      /* Complete enough to stop looking.
-       *
-       * "Any count at all" was too lenient: Facebook often has the comment
-       * tally rendered before the reaction summary arrives, so a post was
-       * marked done while the number that matters most was still missing —
-       * and it stayed at zero reactions forever. Reactions are the last to
-       * appear and the heaviest in the score, so they are what settles it.
-       *
-       * Capped at three reads so a post that genuinely has no reactions is
-       * not re-examined on every sweep for the rest of the scan.
-       */
-      var reads = (prior ? prior.reads : 0) + 1;
-      var complete = (engagement.likes > 0 && (hasText || hasMedia)) || reads >= 3;
-
-      /* Built BEFORE the post is counted as captured.
-       *
-       * SEEN.add used to run first, with the last two fields still being
-       * extracted inside the object literal below it. Anything that threw in
-       * there — and these read the live page, so they can — left the post
-       * marked as captured and never queued. That is the captured counter
-       * climbing while sent stays at zero, which is indistinguishable from a
-       * delivery failure and is not one.
-       *
-       * The optional fields are also individually non-fatal now. A post is
-       * worth keeping without its type or its date; it is worth nothing if
-       * reading either can stop it being sent.
-       */
-      var payload = {
-        // Keyed on the post's OWN origin, so the same post captured from its
-        // group directly and from the feed lands on one row, not two.
-        fb_post_id: effectiveSource.fb_id + "-" + postId,
-        body: body,
-        permalink: permalink,
-        post_type: optional(function () { return extractPostType(article); }, "text"),
-        posted_at: optional(function () { return extractTimestamp(article); }, null),
-        author_name: author.name,
-        author_url: author.url,
-        likes: engagement.likes,
-        comments: engagement.comments,
-        shares: engagement.shares,
-        video_plays: engagement.video_plays,
-        item_type: "post",
-        image_url: media.image_url,
-        image_count: media.image_count,
-        has_video: media.has_video,
-        // Both were being computed and thrown away. They are what lets the
-        // dashboard say something true about a photo post that carries no
-        // typed words, instead of remixing off an empty body.
-        image_text: cut(media.image_text || "", 5000),
-        image_desc: cut(media.image_desc || "", 500),
-        body_from_image: bodyFromImage ? 1 : 0,
-        engagement_read: engagementRead ? 1 : 0
-      };
-
-      // On the feed the server files each post under the origin it carries. Off
-      // the feed there is one page-level source and no per-post source is sent.
-      if (onFeed) {
-        payload.source = {
-          fb_id: effectiveSource.fb_id, kind: effectiveSource.kind,
-          name: effectiveSource.name, url: effectiveSource.url
-        };
-      }
-
-      if (prior) {
-        // Already in the dashboard. Only worth re-sending if this read is
-        // genuinely better than the last one.
-        var better = (engagement.likes > (prior.likes || 0)) ||
-                     (engagementRead && !prior.engagementRead) ||
-                     (body && body.length > prior.bodyLength + 40);
-        article.__tallgrassCaptured = {
-          complete: complete,
-          reads: reads,
-          likes: Math.max(engagement.likes, prior.likes || 0),
-          engagementRead: engagementRead || prior.engagementRead,
-          bodyLength: Math.max(body ? body.length : 0, prior.bodyLength)
-        };
-        if (!better) return;
-        STATS.refreshed++;
-      } else {
-        article.__tallgrassCaptured = {
-          complete: complete,
-          reads: reads,
-          likes: engagement.likes,
-          engagementRead: engagementRead,
-          bodyLength: body ? body.length : 0
-        };
-        SEEN.add(postId);
-        found++;
-      }
-      if (engagementRead) STATS.withEngagement++;
-      if (engagement.comments > 0) STATS.withComments++;
-      if (engagement.shares > 0) STATS.withShares++;
-      if (hasMedia) STATS.withMedia++;
-      maybeAutoReport();
-      logLine(engagement.likes + "r " +
-              engagement.comments + "c " + engagement.shares + "s  " +
-              body.slice(0, 30));
-
-      QUEUE.push(payload);
-      syncQueueClock();
-    }
   }
+
 
   function flush(forceSource) {
     if (!QUEUE.length) return;
@@ -3470,6 +4007,8 @@
   function startAutoScroll() {
     if (autoScrolling) return;
     if (!contextAlive()) { handleOrphaned(); return; }
+    if (scrollCapturing) stopScrollCapture(null, null, { quiet: true });
+    STATS.done = null;
 
     autoScrolling = true;
     idleScrolls = 0;
@@ -3578,7 +4117,7 @@
 
   /* ------------------------------------------------------ HUD */
 
-  var hud, hudBody, hudBtn;
+  var hud, hudBody, hudBtn, scrollBtn;
   var HUD_ID = "tallgrass-hud";
 
   function styleEl(el, styles) {
@@ -3877,6 +4416,18 @@
       else startAutoScroll();
     });
 
+    scrollBtn = document.createElement("button");
+    styleEl(scrollBtn, {
+      width: "100%", marginTop: "0.5em", padding: "0.75em", borderRadius: "9px",
+      border: "1px solid rgba(110,231,183,0.35)", cursor: "pointer",
+      fontWeight: "700", fontSize: "1em", flexShrink: "0",
+      background: "transparent", color: "#6ee7b7"
+    });
+    scrollBtn.addEventListener("click", function () {
+      if (scrollCapturing) stopScrollCapture();
+      else startScrollCapture();
+    });
+
     var rowBtns = document.createElement("div");
     styleEl(rowBtns, { display: "flex", gap: "0.5em", marginTop: "0.5em", flexShrink: "0" });
 
@@ -3939,6 +4490,7 @@
 
     content.appendChild(scroller);
     content.appendChild(hudBtn);
+    content.appendChild(scrollBtn);
     content.appendChild(rowBtns);
 
     hud.appendChild(header);
@@ -4427,15 +4979,23 @@
     }
     var logText = STATS.log.length
       ? STATS.log.join("\n")
-      : "Nothing captured yet.\nPress Start auto-scroll.";
+      : "Nothing captured yet.\nScan and walk away, or scroll to capture.";
     if (hudLog.textContent !== logText) hudLog.textContent = logText;
 
-    var btnText = autoScrolling ? "Stop auto-scroll" : "Start auto-scroll";
+    var btnText = autoScrolling ? "Stop scanning" : "Scan and walk away";
     if (hudBtn.textContent !== btnText) {
       hudBtn.textContent = btnText;
       hudBtn.style.background = autoScrolling
         ? "rgba(224,122,95,0.92)" : "linear-gradient(135deg, #34d399, #10b981)";
       hudBtn.style.color = autoScrolling ? "#fff" : "#04150c";
+    }
+    if (scrollBtn) {
+      var scrollText = scrollCapturing ? "Stop scroll capture" : "Scroll to capture";
+      if (scrollBtn.textContent !== scrollText) {
+        scrollBtn.textContent = scrollText;
+        scrollBtn.style.background = scrollCapturing ? "rgba(224,122,95,0.92)" : "transparent";
+        scrollBtn.style.color = scrollCapturing ? "#fff" : "#6ee7b7";
+      }
     }
   }
 
@@ -4472,13 +5032,15 @@
     // the group's size, and "2" was plainly wrong as one.
     // Captured, and how many of those were new, in one line — shown once a
     // scan has captured something rather than as a column of zeros.
-    if (autoScrolling || SEEN.size) {
+    if (autoScrolling || scrollCapturing || SEEN.size) {
       hudBody.appendChild(row(
         "Captured",
         SEEN.size + " / " + maxPosts + (STATS.added ? " · " + STATS.added + " new" : ""),
         SEEN.size >= maxPosts ? "#6ee7b7" : null
       ));
     }
+    var gapText = gapWarning();
+    if (gapText) hudBody.appendChild(hudNote(gapText));
     // The number after the slash, changeable right here. It used to be hidden
     // on Messenger, which had a picker of its own for chats; the extension no
     // longer runs there at all.
@@ -4595,7 +5157,7 @@
   /* ------------------------------------------------------ wiring */
 
   chrome.storage.local.get(
-    ["enabled", "maxPosts", "maxMinutes", "endpoint"],
+    ["enabled", "maxPosts", "maxMinutes", "endpoint", "tallgrassScrollPending"],
     function (state) {
       enabled = state.enabled !== false;
       maxPosts = snapPostTarget(state.maxPosts);
@@ -4608,6 +5170,7 @@
       // bug for exactly the people who hit it.
       maxMinutes = minutesFor(maxPosts);
       endpointLabel = hostOf(state.endpoint || "http://localhost:5050");
+      try { restorePending(state && state.tallgrassScrollPending); } catch (err) {}
       renderHud();
     }
   );
@@ -4616,6 +5179,7 @@
     if (changes.enabled) {
       enabled = changes.enabled.newValue !== false;
       if (!enabled && autoScrolling) stopAutoScroll("Capture turned off");
+      if (!enabled && scrollCapturing) stopScrollCapture("Capture turned off.");
     }
     // The target carries its own time ceiling with it, here as on load, so a
     // change made in the popup cannot leave the two disagreeing.
@@ -4636,8 +5200,19 @@
       stopAutoScroll(null, "Stopped — " + SEEN.size + " posts captured");
       sendResponse({ ok: true });
     }
+    if (message.type === "OUTLIER_SCROLL_START") { startScrollCapture(); sendResponse({ ok: true }); }
+    if (message.type === "OUTLIER_SCROLL_STOP")  { stopScrollCapture(); sendResponse({ ok: true }); }
     if (message.type === "OUTLIER_SCAN")  { scanPosts(); flush(); sendResponse({ ok: true, stats: STATS }); }
-    if (message.type === "OUTLIER_STATS") { sendResponse({ ok: true, stats: STATS, scrolling: autoScrolling }); }
+    if (message.type === "OUTLIER_STATS") {
+      sendResponse({
+        ok: true,
+        stats: STATS,
+        scrolling: autoScrolling,
+        scrollCapturing: scrollCapturing,
+        captured: SEEN.size,
+        gapWarning: gapWarning()
+      });
+    }
   });
 
   /* Capture only while a scan is running.
@@ -4671,6 +5246,29 @@
     clearTimeout(scanTimer);
     scanTimer = setTimeout(scanPosts, 800);
   }).observe(document.body, { childList: true, subtree: true });
+
+  // Separate from the scan observer. It reads inserted nodes immediately,
+  // including ones Facebook removes before the next paint.
+  if (typeof MutationObserver === "function") {
+    scrollObserver = new MutationObserver(onScrollMutations);
+    try {
+      scrollObserver.observe(document.body || document.documentElement, {
+        childList: true, subtree: true
+      });
+    } catch (err) { scrollObserver = null; }
+  }
+  ensureScrollIO();
+
+  function leavePage() {
+    persistScrollNow();
+    try {
+      chrome.runtime.sendMessage({ type: "OUTLIER_FLUSH_PENDING" }, function () {});
+    } catch (err) {}
+  }
+  window.addEventListener("pagehide", leavePage);
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) persistScrollNow();
+  });
 
   setInterval(flush, 4000);
 
@@ -4734,6 +5332,19 @@
     parseCount: parseCount,
     scanPosts: scanPosts,
     flush: flush,
+    startScrollCapture: startScrollCapture,
+    stopScrollCapture: stopScrollCapture,
+    flushScrollNow: flushScrollNow,
+    persistScrollNow: persistScrollNow,
+    ingestInserted: function (node) {
+      if (!scrollCapturing) return 0;
+      var before = SEEN.size;
+      onScrollMutations([{ addedNodes: node ? [node] : [], target: node }]);
+      return SEEN.size - before;
+    },
+    scrollReport: scrollReport,
+    pendingSnapshot: pendingSnapshot,
+    lastPersisted: function () { return lastPersisted; },
     detectSource: detectSource,
     lastSource: function () { return lastKnownSource; },
     // The two halves of a scan step, and the switch between the driver that
