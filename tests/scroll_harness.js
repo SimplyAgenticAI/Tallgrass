@@ -12,6 +12,8 @@ var http = require("http");
 var fs = require("fs");
 var path = require("path");
 var child = require("child_process");
+var net = require("net");
+var crypto = require("crypto");
 
 var ROOT = path.join(__dirname, "..");
 var HTML = fs.readFileSync(path.join(__dirname, "scroll_feed.html"));
@@ -36,6 +38,125 @@ function serve() {
     });
     server.listen(0, "127.0.0.1", function () {
       resolve({ server: server, port: server.address().port });
+    });
+  });
+}
+
+/* A tiny websocket client.
+ *
+ * CI runs this file on Node 20, which has no global WebSocket. Node 22 does.
+ * Chrome's debugging port only speaks websockets, so the handshake and the
+ * frames live here rather than in a dependency the rest of the suite does
+ * not use.
+ */
+function wsFrame(data, opcode) {
+  var payload = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
+  var op = opcode == null ? 0x1 : opcode;
+  var head;
+  if (payload.length < 126) {
+    head = Buffer.alloc(2);
+    head[1] = 0x80 | payload.length;
+  } else if (payload.length < 65536) {
+    head = Buffer.alloc(4);
+    head[1] = 0x80 | 126;
+    head.writeUInt16BE(payload.length, 2);
+  } else {
+    head = Buffer.alloc(10);
+    head[1] = 0x80 | 127;
+    head.writeUInt32BE(payload.length, 6);
+  }
+  head[0] = 0x80 | op;
+  var mask = crypto.randomBytes(4);
+  var masked = Buffer.alloc(payload.length);
+  for (var i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i % 4];
+  return Buffer.concat([head, mask, masked]);
+}
+
+function openWebSocket(wsUrl) {
+  var parsed = new URL(wsUrl);
+  return new Promise(function (resolve, reject) {
+    var socket = net.connect(Number(parsed.port) || 80, parsed.hostname);
+    var listeners = {};
+    var buf = Buffer.alloc(0);
+    var upgraded = false;
+    var settled = false;
+    function emit(type, ev) {
+      (listeners[type] || []).forEach(function (fn) { fn(ev); });
+    }
+    function fail(err) {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+      emit("error", err);
+      socket.destroy();
+    }
+    var api = {
+      addEventListener: function (type, fn) {
+        (listeners[type] || (listeners[type] = [])).push(fn);
+      },
+      send: function (text) { socket.write(wsFrame(text)); },
+      close: function () { try { socket.end(); } catch (err) {} }
+    };
+    socket.on("error", fail);
+    socket.on("connect", function () {
+      var key = crypto.randomBytes(16).toString("base64");
+      socket.write(
+        "GET " + (parsed.pathname || "/") + (parsed.search || "") + " HTTP/1.1\r\n" +
+        "Host: " + parsed.host + "\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + key + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+      );
+    });
+    socket.on("data", function (chunk) {
+      buf = Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        var split = buf.indexOf("\r\n\r\n");
+        if (split < 0) return;
+        var head = buf.slice(0, split).toString("utf8");
+        buf = buf.slice(split + 4);
+        if (head.indexOf("101") < 0) {
+          fail(new Error("Chrome refused the debugging socket"));
+          return;
+        }
+        upgraded = true;
+        settled = true;
+        resolve(api);
+        emit("open", {});
+      }
+      while (buf.length >= 2) {
+        var op = buf[0] & 0x0f;
+        var masked = buf[1] & 0x80;
+        var len = buf[1] & 0x7f;
+        var offset = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = buf.readUInt32BE(6);
+          offset = 10;
+        }
+        if (masked) {
+          if (buf.length < offset + 4) return;
+          offset += 4;
+        }
+        if (buf.length < offset + len) return;
+        var payload = Buffer.from(buf.slice(offset - (masked ? 4 : 0), offset + len));
+        var maskKey = masked ? buf.slice(offset - 4, offset) : null;
+        buf = buf.slice(offset + len);
+        if (maskKey) {
+          var body = payload.slice(4);
+          for (var i = 0; i < body.length; i++) body[i] ^= maskKey[i % 4];
+          payload = body;
+        }
+        if (op === 0x8) { socket.end(); return; }
+        if (op === 0x9) { socket.write(wsFrame(payload, 0xA)); continue; }
+        if (op === 0x1) emit("message", { data: payload.toString("utf8") });
+      }
     });
   });
 }
@@ -125,11 +246,7 @@ async function main() {
   var failed = false;
   try {
     var target = await waitForTarget("http://127.0.0.1:" + debugPort);
-    var ws = new WebSocket(target.webSocketDebuggerUrl);
-    await new Promise(function (resolve, reject) {
-      ws.addEventListener("open", resolve);
-      ws.addEventListener("error", reject);
-    });
+    var ws = await openWebSocket(target.webSocketDebuggerUrl);
     var client = cdp(ws);
     await client.send("Page.enable");
     await client.send("Runtime.enable");
